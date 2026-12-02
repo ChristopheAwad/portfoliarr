@@ -124,9 +124,11 @@ def test_history_refetches_after_ttl_expires(fake_yf, monkeypatch):
     faked so the test runs in microseconds, not minutes. (Uses 3M, a
     SETTLED series — the 5D button moved to the short live TTL when it
     went to 30-minute bars; see test_5d_history_uses_the_short_live_ttl.)"""
+    # Two bars, not one: a one-bar long range now triggers the sparse-
+    # history hourly fallback, and this test is about the cache TTL.
     fake_yf.state["history"] = pd.DataFrame(
-        {"Close": [100.0]},
-        index=pd.to_datetime(["2026-08-28"]),
+        {"Close": [100.0, 110.0]},
+        index=pd.to_datetime(["2026-08-27", "2026-08-28"]),
     )
     clock = {"now": 1000.0}
     monkeypatch.setattr(market_data, "time",
@@ -720,11 +722,15 @@ def test_empty_history_recovers_before_the_full_ttl(fake_yf, monkeypatch):
     assert market_data.get_history("AAPL", "3M") == {}
 
     clock["now"] += 20          # past the 15s empty TTL, inside the 600s one
+    # Two bars, not one: a one-bar long range now triggers the sparse-
+    # history hourly fallback, and this test is about the empty TTL.
     fake_yf.state["history"] = pd.DataFrame(
-        {"Close": [100.0]}, index=pd.to_datetime(["2026-08-28"]))
-    assert market_data.get_history("AAPL", "3M") == {"2026-08-28": 100.0}
+        {"Close": [100.0, 110.0]},
+        index=pd.to_datetime(["2026-08-27", "2026-08-28"]))
+    recovery = {"2026-08-27": 100.0, "2026-08-28": 110.0}
+    assert market_data.get_history("AAPL", "3M") == recovery
     assert len(fake_yf.calls) == 2
 
     clock["now"] += 599         # non-empty data keeps the normal 600s TTL
-    assert market_data.get_history("AAPL", "3M") == {"2026-08-28": 100.0}
+    assert market_data.get_history("AAPL", "3M") == recovery
     assert len(fake_yf.calls) == 2
