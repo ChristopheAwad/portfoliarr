@@ -27,6 +27,7 @@
 
 import threading
 import time
+from datetime import date as real_date
 from types import SimpleNamespace
 
 import pandas as pd
@@ -55,6 +56,8 @@ def fake_yf(monkeypatch):
                       "currency": "USD"},
         "info": {"shortName": "Apple Inc", "longName": None},
         "history": None,  # tests assign a DataFrame here
+        "history_by_interval": {},  # optional per-interval DataFrames
+        "fail_intervals": set(),    # history() raises for these intervals
         "search": None,   # tests assign a list of Yahoo search hits here
     }
 
@@ -77,7 +80,10 @@ def fake_yf(monkeypatch):
                 calls.append((self.symbol, period, interval))
             else:
                 calls.append(("range", self.symbol, start, end))
-            return state["history"]
+            if interval in state["fail_intervals"]:
+                raise ValueError("history failed")
+            return state["history_by_interval"].get(
+                interval, state["history"])
 
     class FakeSearch:
         """Stand-in for yf.Search: same constructor signature, same
@@ -503,6 +509,287 @@ def test_history_empty_dataframe_returns_empty_dict(fake_yf):
         index=pd.DatetimeIndex([], name="Date"),
     )
     assert market_data.get_history("AAPL", "1M") == {}
+
+
+# ── get_history: sparse long-range series fall back to hourly bars ─────
+#
+# Yahoo has no daily/weekly/monthly history for some interlisted NEO
+# quotes (CGL-C.NE, ZGLD.NE, CASH.NE, ...), but it does have hourly bars.
+# A one-bar long-range reply is that provider gap's signature. Fold the
+# listing's OWN hourly bars down to the requested bar size; never borrow
+# another exchange's listing.
+
+def _freeze_market_date(monkeypatch, today):
+    class FixedDate(real_date):
+        @classmethod
+        def today(cls):
+            return cls(today.year, today.month, today.day)
+
+    monkeypatch.setattr(market_data, "date", FixedDate)
+
+
+@pytest.mark.parametrize(
+    "period,fallback_period",
+    [("3M", "3mo"), ("6M", "6mo"), ("YTD", "1y"), ("1Y", "1y")],
+)
+def test_sparse_daily_history_falls_back_to_hourly(
+        fake_yf, monkeypatch, period, fallback_period):
+    # Pin the calendar year so YTD's clip is stable in every future year.
+    _freeze_market_date(monkeypatch, real_date(2026, 9, 2))
+    fake_yf.state["history_by_interval"] = {
+        "1d": pd.DataFrame(
+            {"Close": [100.0]},
+            index=pd.to_datetime(["2026-09-02"]),
+        ),
+        "1h": pd.DataFrame(
+            {"Close": [10.0, 11.0, 20.0, 21.0, 30.0, 31.0]},
+            index=pd.to_datetime([
+                "2026-08-31 09:30", "2026-08-31 15:30",
+                "2026-09-01 09:30", "2026-09-01 15:30",
+                "2026-09-02 09:30", "2026-09-02 15:30",
+            ]),
+        ),
+    }
+    expected = {
+        "2026-08-31": 11.0,
+        "2026-09-01": 21.0,
+        "2026-09-02": 31.0,
+    }
+
+    assert market_data.get_history("CGL-C.NE", period) == expected
+    assert ("CGL-C.NE", fallback_period, "1h") in fake_yf.calls
+
+    # The folded result is cached like any other success.
+    assert market_data.get_history("CGL-C.NE", period) == expected
+    assert fake_yf.calls.count(
+        ("CGL-C.NE", fallback_period, "1h")) == 1
+
+
+def test_sparse_weekly_history_falls_back_to_two_year_hourly(fake_yf):
+    fake_yf.state["history_by_interval"] = {
+        "1wk": pd.DataFrame(
+            {"Close": [100.0]},
+            index=pd.to_datetime(["2026-09-04"]),
+        ),
+        "1h": pd.DataFrame(
+            {"Close": [10.0, 11.0, 12.0, 20.0, 30.0]},
+            index=pd.to_datetime([
+                "2026-09-03 15:30", "2026-09-04 09:30",
+                "2026-09-04 15:30", "2026-09-08 15:30",
+                "2026-09-15 15:30",
+            ]),
+        ),
+    }
+
+    assert market_data.get_history("CGL-C.NE", "5Y") == {
+        "2026-09-04": 12.0,
+        "2026-09-08": 20.0,
+        "2026-09-15": 30.0,
+    }
+    assert ("CGL-C.NE", "5y", "1wk") in fake_yf.calls
+    assert ("CGL-C.NE", "2y", "1h") in fake_yf.calls
+
+
+def test_sparse_monthly_history_falls_back_to_two_year_hourly(fake_yf):
+    fake_yf.state["history_by_interval"] = {
+        "1mo": pd.DataFrame(
+            {"Close": [100.0]},
+            index=pd.to_datetime(["2026-11-02"]),
+        ),
+        "1h": pd.DataFrame(
+            {"Close": [10.0, 20.0, 21.0, 30.0]},
+            index=pd.to_datetime([
+                "2026-09-30 15:30", "2026-10-01 09:30",
+                "2026-10-30 15:30", "2026-11-02 15:30",
+            ]),
+        ),
+    }
+
+    assert market_data.get_history("CGL-C.NE", "MAX") == {
+        "2026-09-30": 10.0,
+        "2026-10-30": 21.0,
+        "2026-11-02": 30.0,
+    }
+    assert ("CGL-C.NE", "max", "1mo") in fake_yf.calls
+    assert ("CGL-C.NE", "2y", "1h") in fake_yf.calls
+
+
+def test_empty_ytd_history_falls_back_and_clips_to_january(
+        fake_yf, monkeypatch):
+    _freeze_market_date(monkeypatch, real_date(2026, 1, 2))
+    fake_yf.state["history"] = pd.DataFrame(
+        {"Close": pd.Series(dtype=float)},
+        index=pd.Index([], name="Date"),
+    )
+    fake_yf.state["history_by_interval"] = {
+        "1h": pd.DataFrame(
+            {"Close": [10.0, 20.0]},
+            index=pd.to_datetime([
+                "2025-12-31 15:30", "2026-01-02 15:30",
+            ]),
+        ),
+    }
+
+    assert market_data.get_history("CGL-C.NE", "YTD") == {
+        "2026-01-02": 20.0,
+    }
+    assert ("CGL-C.NE", "1y", "1h") in fake_yf.calls
+
+
+def test_empty_ytd_history_prior_year_tail_is_empty(fake_yf, monkeypatch):
+    # Early January, before this thin NEO quote has a bar in the new year:
+    # the 1y fallback must not present last year's tail as year-to-date.
+    _freeze_market_date(monkeypatch, real_date(2026, 1, 2))
+    fake_yf.state["history"] = pd.DataFrame(
+        {"Close": pd.Series(dtype=float)},
+        index=pd.Index([], name="Date"),
+    )
+    fake_yf.state["history_by_interval"] = {
+        "1h": pd.DataFrame(
+            {"Close": [10.0, 20.0, 30.0]},
+            index=pd.to_datetime([
+                "2025-11-03 15:30", "2025-12-30 15:30",
+                "2025-12-31 15:30",
+            ]),
+        ),
+    }
+
+    assert market_data.get_history("CGL-C.NE", "YTD") == {}
+    assert ("CGL-C.NE", "1y", "1h") in fake_yf.calls
+
+
+def test_empty_max_history_falls_back_to_hourly(fake_yf):
+    # yfinance returns an EMPTY frame for period="max" on a symbol whose
+    # advertised valid ranges are only "1d"/"5d"; its index is a plain
+    # Index, not a DatetimeIndex, so the empty reply must not crash.
+    empty = pd.DataFrame(
+        {"Close": pd.Series(dtype=float)},
+        index=pd.Index([], name="Date"),
+    )
+    fake_yf.state["history_by_interval"] = {
+        "1mo": empty,
+        "1h": pd.DataFrame(
+            {"Close": [10.0, 20.0]},
+            index=pd.to_datetime([
+                "2026-09-30 15:30", "2026-10-30 15:30",
+            ]),
+        ),
+    }
+
+    assert market_data.get_history("CGL-C.NE", "MAX") == {
+        "2026-09-30": 10.0,
+        "2026-10-30": 20.0,
+    }
+    assert ("CGL-C.NE", "max", "1mo") in fake_yf.calls
+    assert ("CGL-C.NE", "2y", "1h") in fake_yf.calls
+
+
+def test_empty_daily_history_does_not_fall_back(fake_yf):
+    empty = pd.DataFrame(
+        {"Close": pd.Series(dtype=float)},
+        index=pd.Index([], name="Date"),
+    )
+    fake_yf.state["history"] = empty
+    fake_yf.state["history_by_interval"] = {
+        "1h": pd.DataFrame(
+            {"Close": [10.0]},
+            index=pd.to_datetime(["2026-09-02 15:30"]),
+        ),
+    }
+
+    assert market_data.get_history("AAPL", "3M") == {}
+    assert ("AAPL", "3mo", "1h") not in fake_yf.calls
+
+
+def test_empty_5y_history_does_not_fall_back(fake_yf):
+    empty = pd.DataFrame(
+        {"Close": pd.Series(dtype=float)},
+        index=pd.Index([], name="Date"),
+    )
+    fake_yf.state["history"] = empty
+    fake_yf.state["history_by_interval"] = {
+        "1h": pd.DataFrame(
+            {"Close": [10.0]},
+            index=pd.to_datetime(["2026-09-02 15:30"]),
+        ),
+    }
+
+    # Only MAX/YTD opt into the zero-bar retry; an empty 5Y keeps the
+    # short empty TTL instead of doubling provider calls.
+    assert market_data.get_history("AAPL", "5Y") == {}
+    assert ("AAPL", "5y", "1h") not in fake_yf.calls
+
+
+def test_empty_max_history_keeps_empty_when_hourly_fails(fake_yf):
+    fake_yf.state["history"] = pd.DataFrame(
+        {"Close": pd.Series(dtype=float)},
+        index=pd.Index([], name="Date"),
+    )
+    fake_yf.state["fail_intervals"] = {"1h"}
+
+    assert market_data.get_history("CGL-C.NE", "MAX") == {}
+    assert ("CGL-C.NE", "2y", "1h") in fake_yf.calls
+
+
+def test_healthy_daily_history_does_not_fall_back(fake_yf):
+    fake_yf.state["history"] = pd.DataFrame(
+        {"Close": [100.0, 105.0, 110.0]},
+        index=pd.to_datetime(["2026-08-28", "2026-08-31", "2026-09-01"]),
+    )
+
+    assert market_data.get_history("AAPL", "3M") == {
+        "2026-08-28": 100.0,
+        "2026-08-31": 105.0,
+        "2026-09-01": 110.0,
+    }
+    history_calls = [call for call in fake_yf.calls if isinstance(call, tuple)]
+    assert history_calls == [("AAPL", "3mo", "1d")]
+
+
+def test_failed_hourly_fallback_keeps_the_sparse_primary(fake_yf):
+    fake_yf.state["history"] = pd.DataFrame(
+        {"Close": [100.0]},
+        index=pd.to_datetime(["2026-09-02"]),
+    )
+    fake_yf.state["fail_intervals"] = {"1h"}
+
+    assert market_data.get_history("CGL-C.NE", "3M") == {
+        "2026-09-02": 100.0,
+    }
+    assert ("CGL-C.NE", "3mo", "1d") in fake_yf.calls
+    assert ("CGL-C.NE", "3mo", "1h") in fake_yf.calls
+
+
+def test_fallback_with_no_extra_bars_keeps_the_sparse_primary(fake_yf):
+    fake_yf.state["history_by_interval"] = {
+        "1d": pd.DataFrame(
+            {"Close": [100.0]},
+            index=pd.to_datetime(["2026-09-02"]),
+        ),
+        "1h": pd.DataFrame(
+            {"Close": [99.0]},
+            index=pd.to_datetime(["2026-09-02 15:30"]),
+        ),
+    }
+
+    assert market_data.get_history("CGL-C.NE", "3M") == {
+        "2026-09-02": 100.0,
+    }
+    assert ("CGL-C.NE", "3mo", "1h") in fake_yf.calls
+
+
+def test_intraday_history_never_falls_back(fake_yf):
+    fake_yf.state["history"] = pd.DataFrame(
+        {"Close": [100.0]},
+        index=pd.to_datetime(["2026-09-02 10:00"]),
+    )
+    fake_yf.state["fail_intervals"] = {"1h"}
+
+    assert market_data.get_history("AAPL", "1D") == {
+        "2026-09-02 10:00": 100.0,
+    }
+    history_calls = [call for call in fake_yf.calls if isinstance(call, tuple)]
+    assert history_calls == [("AAPL", "1d", "5m")]
 
 
 # ── get_stats: the detail page's stats grid ───────────────────────────
