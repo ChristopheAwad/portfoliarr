@@ -170,6 +170,41 @@ def test_equity_without_sector_is_unknown(client, fake_market):
         {"ticker": "XYZ", "reason": "no sector data"}]
 
 
+@pytest.mark.parametrize("quote_type", ["ETF", "MUTUALFUND"])
+def test_fund_without_any_sector_data_is_unknown_sector(
+        client, fake_market, quote_type):
+    """A fund with no asset mix, no sector mix and no top-level sector has
+    no proven non-equity sleeve either. The sector concept can apply, so
+    the honest bucket is Unknown ("no sector data") — not n/a, which would
+    claim the fund's sector is inapplicable without evidence."""
+    seed("FUND", 100.0, 1)
+    fake_market.quotes["FUND"] = make_quote("FUND", 100.0, 99.0)
+    fake_market.profiles["FUND"] = make_profile(quote_type=quote_type)
+
+    body = client.get("/api/portfolio/allocation?by=sector").get_json()
+    assert _keys(body) == {"Unknown"}
+    assert _weight(body, "Unknown") == pytest.approx(1.0)
+    assert body["unclassified"] == [
+        {"ticker": "FUND", "reason": "no sector data"}]
+    assert body["excluded"] == []
+
+
+def test_known_bond_only_fund_stays_na_for_sector(client, fake_market):
+    """A fund whose asset mix PROVES a zero equity sleeve is genuinely
+    non-applicable for sector: n/a, with the existing reason. The new
+    Unknown rule for undecided funds must not swallow this certain case."""
+    seed("BND", 100.0, 1)
+    fake_market.quotes["BND"] = make_quote("BND", 100.0, 99.0)
+    fake_market.profiles["BND"] = make_profile(
+        quote_type="ETF", asset_mix={"Bonds": 1.0, "Stocks": 0.0})
+
+    body = client.get("/api/portfolio/allocation?by=sector").get_json()
+    assert _keys(body) == {"n/a"}
+    assert body["unclassified"] == [
+        {"ticker": "BND", "reason": "sector not applicable"}]
+    assert body["excluded"] == []
+
+
 # ── Route: country ───────────────────────────────────────────────────────
 
 def test_country_matrix(client, fake_market):

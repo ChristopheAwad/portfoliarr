@@ -590,6 +590,24 @@ def test_log_inherits_shared_validator_rules(client, fake_market):
     assert res.status_code == 400
 
 
+@pytest.mark.parametrize(
+    "ticker", [True, 123, None, [], {}],
+    ids=["bool", "number", "null", "list", "dict"],
+)
+def test_log_non_string_ticker_is_required_error(client, fake_market, ticker):
+    """A ticker must be a non-empty STRING. Stringifying other JSON types
+    ("TRUE", "123", "NONE", "[]", "{}") turns them into fake symbols that
+    reach Yahoo. Reject them at the required-field check with the same 400
+    and nothing stored."""
+    res = client.post("/api/transactions", json={
+        "ticker": ticker, "date": "2026-08-31",
+        "price": 10.0, "qty": 1, "type": "BUY",
+    })
+    assert res.status_code == 400
+    assert res.get_json() == {"error": "ticker is required"}
+    assert db.get_transactions(1) == []
+
+
 def test_log_malformed_body_returns_400(client):
     res = client.post("/api/transactions")   # no JSON body
     assert res.status_code == 400

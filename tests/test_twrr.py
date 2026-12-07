@@ -30,6 +30,8 @@
 #     index is reported WHILE the portfolio had a real, positive base;
 #   * nothing computable → index_values null + twrr_pct null (never 0/0).
 
+import json
+import math
 from datetime import date, timedelta
 
 import pytest
@@ -521,15 +523,19 @@ def test_first_positive_base_skips_leading_zero_bars():
     """A leading $0 bar (a cross-market holiday: the first held ticker
     printed no bar, so only the OTHER market's date exists) must not null
     the whole index. The chain starts at the first bar with a positive
-    value; that bar's flow is the base, exactly like bar 0's."""
+    value; that bar's flow is the base, exactly like bar 0's. The skipped
+    bars stay in the series as `None`, so the index aligns 1:1 with the
+    labels/values arrays the chart draws."""
     index, pct = twr([0.0, 100.0, 110.0], [0.0, 100.0, 0.0])
-    assert index == pytest.approx([100.0, 110.0])
+    assert index[0] is None
+    assert index[1:] == pytest.approx([100.0, 110.0])
     assert pct == pytest.approx(10.0)
 
 
 def test_first_positive_base_can_start_later():
     index, pct = twr([0.0, 0.0, 100.0, 110.0], [0.0, 0.0, 100.0, 0.0])
-    assert index == pytest.approx([100.0, 110.0])
+    assert index[:2] == [None, None]
+    assert index[2:] == pytest.approx([100.0, 110.0])
     assert pct == pytest.approx(10.0)
 
 
@@ -541,7 +547,8 @@ def test_flows_before_the_base_bar_are_ignored():
     """A flow recorded before the first positive base belongs to a base
     that never entered the series; it must not affect the chain."""
     index, pct = twr([0.0, 100.0, 110.0], [50.0, 100.0, 0.0])
-    assert index == pytest.approx([100.0, 110.0])
+    assert index[0] is None
+    assert index[1:] == pytest.approx([100.0, 110.0])
     assert pct == pytest.approx(10.0)
 
 
@@ -549,11 +556,21 @@ def test_one_positive_bar_leaves_nothing_to_chain():
     assert twr([0.0, 5.0], [0.0, 5.0]) == (None, None)
 
 
+def test_shifted_base_without_two_bars_is_still_null():
+    """The `len(chained) < 2` guard runs BEFORE any leading padding: a
+    shifted base whose very next bar breaks the chain has nothing to
+    report and must stay (None, None), not [None, None]."""
+    assert twr([0.0, 0.0, 100.0, 0.0],
+               [0.0, 0.0, 100.0, 0.0]) == (None, None)
+
+
 def test_truncation_still_applies_after_a_shifted_base():
     """A later withdrawal that empties the base still truncates: only the
-    prices measured while the portfolio had a positive base are reported."""
+    prices measured while the portfolio had a positive base are reported,
+    with the skipped leading bar still padded as `None`."""
     index, pct = twr([0.0, 100.0, 110.0, 120.0], [0.0, 100.0, 0.0, 500.0])
-    assert index == pytest.approx([100.0, 110.0])
+    assert index[0] is None
+    assert index[1:] == pytest.approx([100.0, 110.0])
     assert pct == pytest.approx(10.0)
 
 
@@ -657,3 +674,254 @@ def test_leading_trim_grace_boundary(client, fake_market, first_bar,
     body = client.get("/api/portfolio/history?period=3M").get_json()
     assert body["labels"][0] == expected_first
     assert body["twrr_pct"] is not None
+
+
+# ── State transitions: fractional closes, reopens, trapped flows ──────
+
+def test_fractional_close_does_not_blow_up_twr(client, fake_market):
+    """A position sold to a zero quantity with fractional trades can leave
+    a floating-point crumb: 0.1 + 0.2 − 0.3 ≈ 5.6e-17 shares. That crumb
+    is not a holding. The closed bar must be worth exactly $0, and the
+    next day's real $100 position must not be measured against a crumb
+    (the +180-quadrillion-percent blow-up).
+        A: BUY 0.1 @ 100, BUY 0.2 @ 100, SELL 0.3 @ 120  → flat, $0
+        B: BUY 10 @ 10 next day, then 11 → values [0, 100, 110]"""
+    seed_transaction(ticker="A", date="2026-08-28", price=100.0, qty=0.1,
+                     currency="CAD")
+    seed_transaction(ticker="A", date="2026-08-28", price=100.0, qty=0.2,
+                     currency="CAD")
+    seed_transaction(ticker="A", date="2026-08-28", price=120.0, qty=0.3,
+                     tx_type="SELL", currency="CAD")
+    seed_transaction(ticker="B", date="2026-08-31", price=10.0, qty=10.0,
+                     currency="CAD")
+    fake_market.histories["A"] = {"2026-08-28": 100.0}
+    fake_market.histories["B"] = {
+        "2026-08-31": 10.0, "2026-09-01": 11.0,
+    }
+
+    body = client.get("/api/portfolio/history?period=1M").get_json()
+    assert body["values"][0] == 0.0
+    assert body["values"] == pytest.approx([0.0, 100.0, 110.0])
+    assert body["index_values"] is not None
+    assert body["index_values"][0] is None
+    assert body["index_values"][1:] == pytest.approx([100.0, 110.0])
+    assert body["twrr_pct"] == pytest.approx(10.0)
+    # The sell's recouped cash stays a ledger fact at zero quantity
+    # (+10 +20 −36 = −6), so the cost line keeps the realized trade.
+    assert body["costs"] == pytest.approx([-6.0, 94.0, 94.0])
+    # A closed position that prints no later bar is not unpriced.
+    assert "valuation_status" not in body
+    assert "unpriced_symbols" not in body
+
+
+def test_reopened_position_ignores_stale_pre_close_price(client, fake_market):
+    """Closing a position must forget its carried-forward close. When it
+    is re-bought later on a label where it prints no fresh bar, it
+    contributes 0 — it must NOT be valued at the stale close from before
+    the sale (which would fake a fresh $1,000 position and a distorted
+    TWR). B keeps printing so the labels keep coming."""
+    seed_transaction(ticker="A", date="2026-08-28", price=100.0, qty=10.0,
+                     currency="CAD")
+    seed_transaction(ticker="A", date="2026-08-31", price=200.0, qty=10.0,
+                     tx_type="SELL", currency="CAD")
+    seed_transaction(ticker="A", date="2026-09-02", price=300.0, qty=10.0,
+                     currency="CAD")
+    seed_transaction(ticker="B", date="2026-08-28", price=10.0, qty=10.0,
+                     currency="CAD")
+    fake_market.histories["A"] = {
+        "2026-08-28": 100.0, "2026-08-31": 200.0,
+    }
+    fake_market.histories["B"] = {
+        day: 10.0 for day in (
+            "2026-08-28", "2026-08-31", "2026-09-01",
+            "2026-09-02", "2026-09-03",
+        )
+    }
+
+    body = client.get("/api/portfolio/history?period=1M").get_json()
+    assert body["values"] == pytest.approx([1100.0, 100.0, 100.0,
+                                            100.0, 100.0])
+    # The sale is a withdrawal on its own bar: +100% on A's $1,000 in a
+    # $1,100 base = +90.9%. The re-buy (flow pending, no fresh price) must
+    # leave that chain flat, not truncate it.
+    assert body["index_values"][0] == pytest.approx(100.0)
+    assert body["index_values"][1:] == pytest.approx([2100.0 / 11.0] * 4)
+    assert body["twrr_pct"] == pytest.approx(2100.0 / 11.0 - 100.0)
+
+
+def test_same_day_round_trip_does_not_trap_pending_flows(client, fake_market):
+    """A BUY and SELL that net to zero on a ticker with no bar that day
+    must not leave cash flows waiting for a later price. Otherwise the
+    round-trip's flows flush on the future BUY's bar and fake a return.
+    B keeps the portfolio priced while A is flat."""
+    seed_transaction(ticker="B", date="2026-08-28", price=10.0, qty=10.0,
+                     currency="CAD")
+    seed_transaction(ticker="A", date="2026-08-31", price=100.0, qty=10.0,
+                     currency="CAD")
+    seed_transaction(ticker="A", date="2026-08-31", price=120.0, qty=10.0,
+                     tx_type="SELL", currency="CAD")
+    seed_transaction(ticker="A", date="2026-09-02", price=110.0, qty=10.0,
+                     currency="CAD")
+    fake_market.histories["A"] = {
+        "2026-09-02": 110.0, "2026-09-03": 121.0,
+    }
+    fake_market.histories["B"] = {
+        day: 10.0 for day in (
+            "2026-08-28", "2026-08-31", "2026-09-01",
+            "2026-09-02", "2026-09-03",
+        )
+    }
+
+    body = client.get("/api/portfolio/history?period=1M").get_json()
+    assert body["values"] == pytest.approx([100.0, 100.0, 100.0,
+                                            1200.0, 1310.0])
+    # Only the later BUY at the ticker's first price is a real flow: the
+    # re-buy is flat, then A rises 10% inside a $1,000 portfolio base.
+    assert body["index_values"] == pytest.approx(
+        [100.0, 100.0, 100.0, 100.0, 1310.0 * 100.0 / 1200.0]
+    )
+    assert body["twrr_pct"] == pytest.approx(1310.0 / 1200.0 * 100.0 - 100.0)
+
+
+# ── Leading-trimmed labels must not keep phantom flow/price state ─────
+
+def test_trimmed_bar_round_trip_does_not_distort_twr(client, fake_market):
+    """AAPL was bought before the axis start and its first bar is one day
+    later, inside the holiday grace, so label L is trimmed while it waits.
+    MSFT round-trips on that trimmed L and is re-bought on the first kept
+    bar; its first price prints later. The trimmed round-trip's flows must
+    be forgotten, not dumped onto the future bar."""
+    seed_transaction(ticker="AAPL", date="2026-08-07", price=100.0,
+                     qty=10.0, currency="CAD")
+    seed_transaction(ticker="MSFT", date="2026-08-10", price=50.0, qty=10.0,
+                     currency="CAD")
+    seed_transaction(ticker="MSFT", date="2026-08-10", price=60.0, qty=10.0,
+                     tx_type="SELL", currency="CAD")
+    seed_transaction(ticker="MSFT", date="2026-08-11", price=55.0, qty=10.0,
+                     currency="CAD")
+    fake_market.histories["AAPL"] = {
+        "2026-08-11": 100.0, "2026-08-12": 101.0, "2026-08-13": 102.0,
+    }
+    fake_market.histories["MSFT"] = {
+        "2026-08-10": 50.0, "2026-08-13": 70.0,
+    }
+
+    body = client.get("/api/portfolio/history?period=3M").get_json()
+    # L (08-10) was trimmed: the kept axis proves it.
+    assert body["labels"] == ["2026-08-11", "2026-08-12", "2026-08-13"]
+    assert body["labels"][0] == "2026-08-11"
+    # MSFT prices 0 on the first two kept bars, then 10 @ 70 = $700 on the
+    # last: values 1000 → 1010 → 1720.
+    assert body["values"] == pytest.approx([1000.0, 1010.0, 1720.0])
+    # Only the re-buy flow (+$550) belongs to MSFT's first priced bar:
+    # (1720 − 550 − 1010) / 1010 = +15.84%, after +1% = +17% total.
+    # The trimmed round-trip (−$100) must not add to that flow.
+    assert body["index_values"] == pytest.approx([100.0, 101.0, 117.0])
+    assert body["twrr_pct"] == pytest.approx(17.0)
+
+
+def test_trimmed_bar_close_and_reopen_does_not_reuse_stale_close(
+        client, fake_market):
+    """A position priced on a trimmed bar L, sold to zero on trimmed L+1,
+    then re-bought on the first kept bar L+2 with no fresh bar must NOT be
+    valued at the stale close from L. It contributes 0 and the chart is
+    marked partial (B still prices)."""
+    seed_transaction(ticker="A", date="2026-08-07", price=100.0, qty=10.0,
+                     currency="CAD")
+    seed_transaction(ticker="A", date="2026-08-11", price=110.0, qty=10.0,
+                     tx_type="SELL", currency="CAD")
+    seed_transaction(ticker="A", date="2026-08-12", price=200.0, qty=10.0,
+                     currency="CAD")
+    seed_transaction(ticker="B", date="2026-08-07", price=10.0, qty=10.0,
+                     currency="CAD")
+    fake_market.histories["A"] = {
+        "2026-08-10": 100.0, "2026-08-11": 110.0,
+    }
+    fake_market.histories["B"] = {
+        "2026-08-12": 10.0, "2026-08-13": 10.0, "2026-08-14": 10.0,
+    }
+
+    body = client.get("/api/portfolio/history?period=3M").get_json()
+    # L (08-10) and L+1 (08-11) were trimmed; the first kept bar is L+2.
+    assert body["labels"] == ["2026-08-12", "2026-08-13", "2026-08-14"]
+    assert body["labels"][0] == "2026-08-12"
+    # A is held again but has no fresh bar: only B's $100 is priced.
+    assert body["values"] == pytest.approx([100.0, 100.0, 100.0])
+    assert body.get("valuation_status") in ("partial", "unavailable")
+    assert "A" in body.get("unpriced_symbols", [])
+
+
+# ── Unusable FX rates never reach the JSON payload ───────────────────
+
+BAD_FX_RATES = [
+    pytest.param(float("nan"), id="nan"),
+    pytest.param(float("inf"), id="inf"),
+    pytest.param(0.0, id="zero"),
+    pytest.param(-1.0, id="negative"),
+]
+
+
+def _assert_payload_is_strict_json(response):
+    body = json.loads(response.data)
+    # json.dumps(..., allow_nan=False) raises on NaN/Infinity, which
+    # Flask's default encoder happily emits even though JSON forbids it.
+    json.dumps(body, allow_nan=False)
+    assert b"NaN" not in response.data
+    assert b"Infinity" not in response.data
+    return body
+
+
+@pytest.mark.parametrize("rate", BAD_FX_RATES)
+def test_unusable_live_fx_rate_contributes_zero(client, fake_market, rate):
+    """A live USDCAD rate that is NaN, infinite, or ≤ 0 cannot honestly
+    convert a USD holding. The stored rate is NULL so the COST side falls
+    back to that same live rate: both costs and values must contribute 0
+    instead of leaking NaN/Infinity into the JSON."""
+    seed_transaction(ticker="U", date="2026-08-28", price=100.0, qty=10.0,
+                     currency="USD", fx_rate=None)
+    fake_market.histories["U"] = {
+        "2026-08-28": 100.0, "2026-08-31": 110.0,
+    }
+    fake_market.fx_rates["USDCAD"] = rate
+
+    response = client.get("/api/portfolio/history?period=1M")
+    body = _assert_payload_is_strict_json(response)
+    assert body["values"] == [0.0, 0.0]
+    assert body["costs"] == [0.0, 0.0]
+    assert all(math.isfinite(value) for value in body["values"])
+    assert all(math.isfinite(cost) for cost in body["costs"])
+
+
+@pytest.mark.parametrize("rate", BAD_FX_RATES)
+def test_unusable_stored_fx_rate_contributes_zero(client, fake_market,
+                                                  monkeypatch, rate):
+    """A stored transaction rate that is NaN, infinite, or ≤ 0 is not a
+    frozen fact we can use: that transaction's cost contributes 0. The
+    value side still uses the (valid) live rate.
+
+    SQLite turns a NaN REAL into NULL on insert, so inject the rate into
+    the row the route reads to exercise the non-finite path faithfully.
+    """
+    seed_transaction(ticker="U", date="2026-08-28", price=100.0, qty=10.0,
+                     currency="USD", fx_rate=1.2)
+    real_get_transactions = db.get_transactions
+
+    def with_bad_stored_rate(portfolio_id):
+        rows = real_get_transactions(portfolio_id)
+        for row in rows:
+            if row["ticker"] == "U":
+                row["fx_rate"] = rate
+        return rows
+
+    monkeypatch.setattr(db, "get_transactions", with_bad_stored_rate)
+    fake_market.histories["U"] = {
+        "2026-08-28": 100.0, "2026-08-31": 110.0,
+    }
+    fake_market.fx_rates["USDCAD"] = 1.25
+
+    response = client.get("/api/portfolio/history?period=1M")
+    body = _assert_payload_is_strict_json(response)
+    assert body["values"] == pytest.approx([1250.0, 1375.0])
+    assert body["costs"] == [0.0, 0.0]
+    assert all(math.isfinite(value) for value in body["values"])
+    assert all(math.isfinite(cost) for cost in body["costs"])

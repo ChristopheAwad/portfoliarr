@@ -516,6 +516,109 @@ def test_fully_sold_portfolio_has_no_slices(client, fake_market):
     assert body["excluded"] == []
 
 
+def test_fractional_close_is_absent_from_every_allocation_list(
+        client, fake_market):
+    """BUY 0.1 + BUY 0.2, SELL 0.3 leaves only float dust. A closed
+    position must appear in NO list: not a slice, not unclassified, not
+    excluded. The dust is flat, not a holding to classify."""
+    seed("AAPL", 100.0, 0.1)
+    seed("AAPL", 100.0, 0.2, date="2026-08-02")
+    seed("AAPL", 120.0, 0.3, tx_type="SELL", date="2026-08-03")
+    fake_market.quotes["AAPL"] = make_quote("AAPL", 100.0, 99.0)
+    fake_market.profiles["AAPL"] = make_profile(sector="Technology")
+
+    body = client.get("/api/portfolio/allocation?by=sector").get_json()
+    assert body["slices"] == []
+    assert body["unclassified"] == []
+    assert body["excluded"] == []
+
+
+@pytest.mark.parametrize(
+    "mode", ["raises", "unsupported", "missing_fx"],
+    ids=["quote-raises", "unsupported-currency", "missing-fx"],
+)
+def test_closed_and_short_tickers_never_fetch_quotes_or_get_excluded(
+        client, fake_market, monkeypatch, mode):
+    """Closed (exact and fractional-dust) and short positions never
+    contribute to a wedge, so the route must filter them BEFORE pricing.
+    Pricing them anyway both wastes a quote and lets a failed quote put a
+    harmless flat/short ticker into excluded[]. Only the real long may be
+    quoted."""
+    seed("LONG", 100.0, 10)
+    seed("FLAT", 100.0, 10)
+    seed("FLAT", 100.0, 10, tx_type="SELL", date="2026-08-02")
+    seed("FRAC", 100.0, 0.1)
+    seed("FRAC", 100.0, 0.2, date="2026-08-02")
+    seed("FRAC", 120.0, 0.3, tx_type="SELL", date="2026-08-03")
+    seed("SHORT", 100.0, 4, tx_type="SELL")
+
+    calls = []
+
+    def fake_quote(symbol):
+        calls.append(symbol)
+        if symbol == "LONG":
+            return make_quote("LONG", 100.0, 99.0)
+        if mode == "raises":
+            raise KeyError(symbol)
+        if mode == "unsupported":
+            return make_quote(symbol, 100.0, 99.0, currency="EUR")
+        return make_quote(symbol, 100.0, 99.0, currency="USD")
+
+    monkeypatch.setattr(app_module, "get_quote", fake_quote)
+    fake_market.profiles["LONG"] = make_profile(sector="Technology")
+
+    body = client.get("/api/portfolio/allocation?by=sector").get_json()
+    assert calls == ["LONG"]
+    assert [s["key"] for s in body["slices"]] == ["Technology"]
+    assert body["unclassified"] == []
+    assert body["excluded"] == []
+
+
+def test_live_usd_quote_fetches_rate_even_when_stored_is_cad(
+        client, fake_market):
+    """The QUOTE's currency is today's truth. A row stored as CAD whose
+    live quote now says USD still needs USDCAD for its position value —
+    the rate decision must follow the quote, not the stored fact."""
+    seed("AAPL", 100.0, 10, currency="CAD", fx_rate=1.0)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", 150.0, 145.0,
+                                            currency="USD")
+    fake_market.fx_rates["USDCAD"] = 1.30
+    fake_market.profiles["AAPL"] = make_profile(sector="Technology")
+
+    body = client.get("/api/portfolio/allocation?by=sector").get_json()
+    assert body["excluded"] == []
+    assert len(body["slices"]) == 1
+    assert body["slices"][0]["key"] == "Technology"
+    assert body["slices"][0]["value"] == pytest.approx(10 * 150 * 1.30)
+    assert body["slices"][0]["weight"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "live_rate",
+    [float("nan"), float("inf"), 0.0, -1.0],
+    ids=["nan", "inf", "zero", "negative"],
+)
+def test_unusable_live_rate_excludes_usd_without_nan(
+        client, fake_market, live_rate):
+    """A bad USDCAD rate cannot price a USD holding. The ticker joins
+    excluded[] with a rate reason and contributes nothing — no slice, no
+    NaN/Inf in the reply. Only finite, positive rates are usable."""
+    seed("AAPL", 100.0, 10, currency="USD", fx_rate=1.30)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", 150.0, 145.0,
+                                            currency="USD")
+    fake_market.fx_rates["USDCAD"] = live_rate
+    fake_market.profiles["AAPL"] = make_profile(sector="Technology")
+
+    res = client.get("/api/portfolio/allocation?by=sector")
+    body = res.get_json()
+    assert body["slices"] == []
+    assert body["unclassified"] == []
+    assert any(e["ticker"] == "AAPL" and "rate" in e["reason"].lower()
+               for e in body["excluded"])
+    assert b"NaN" not in res.data
+    assert b"Infinity" not in res.data
+
+
 def test_unpriced_ticker_appears_in_excluded_with_reason(client, fake_market):
     """A dead ticker (quote failed) is excluded from slices and appears
     in the excluded list with a reason."""
