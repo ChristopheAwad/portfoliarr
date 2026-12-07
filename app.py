@@ -1614,7 +1614,9 @@ def _time_weighted_return(values, flows):
         measure against. The chain starts at the first bar with a positive
         value; that bar's own flow is part of its base, exactly like bar 0,
         and any flow recorded before it is likewise ignored (it belongs to
-        a base that never entered the series).
+        a base that never entered the series). Those skipped bars stay in
+        the returned list as `None`, so the index aligns 1:1 with the
+        labels/values arrays the chart draws.
       * A bar whose BASE (the previous value) is ≤ 0 ends the chain:
         that is the ledger's oversell fold gone net-short, a fully
         withdrawn portfolio, or nothing priced. The index is TRUNCATED to
@@ -1631,17 +1633,23 @@ def _time_weighted_return(values, flows):
     start = next((i for i, value in enumerate(values) if value > 0), None)
     if start is None or start == len(values) - 1:
         return None, None
-    index = [100.0]
+    chained = [100.0]
     for i in range(start + 1, len(values)):
         prev = values[i - 1]
         post_flow_value = values[i] - flows[i]
         if prev <= 0 or post_flow_value <= 0:
             break
         r = (post_flow_value - prev) / prev
-        index.append(index[-1] * (1 + r))
-    if len(index) < 2:
+        chained.append(chained[-1] * (1 + r))
+    # The length guard runs BEFORE padding: a shifted base whose next bar
+    # breaks the chain has nothing to report and stays (None, None), not
+    # a fake [None, ..., 100.0] / 0.0%.
+    if len(chained) < 2:
         return None, None
-    return index, (index[-1] / 100.0 - 1.0) * 100.0
+    return (
+        [None] * start + chained,
+        (chained[-1] / 100.0 - 1.0) * 100.0,
+    )
 
 
 def _parse_compare_symbols(raw):
@@ -1696,10 +1704,12 @@ def portfolio_history():
     The first three keys: labels/values (the CAD value line) and costs
     (the netted cost basis) — see the section comment in this module.
     The last two power the TWR "Performance" chart view:
-      index_values — a growth-of-$100 index (100 at bar 0), chained from
-        per-bar returns with cash flows removed (see
-        _time_weighted_return). May be SHORTER than labels (the chain
-        truncates at a non-positive base) or null (nothing computable).
+      index_values — a growth-of-$100 index aligned 1:1 with labels,
+        chained from per-bar returns with cash flows removed (see
+        _time_weighted_return). Leading bars before the first positive
+        base are `None` (never counted as $0 growth); the chain may be
+        TRUNCATED at the END when a base turns non-positive, so the list
+        can be SHORTER than labels. null when nothing is computable.
       twrr_pct     — the time-weighted % over the SAME span the index
         covers (= index end as a %). null when the index is null.
 
@@ -2087,7 +2097,7 @@ def portfolio_history():
             rate = 1.0
         elif tx["currency"] == "USD":
             rate = tx["fx_rate"] if tx["fx_rate"] is not None else live_rate
-            if rate is None:
+            if not _usable_fx_rate(rate):
                 return 0.0   # unconvertible — contributes 0 (see above)
         else:
             return 0.0       # unsupported currency — contributes 0
@@ -2145,7 +2155,7 @@ def portfolio_history():
             # tx, app-created data never mixes). Degrade to 0 like the
             # cost side above rather than multiply by None.
             rate = live_rate
-            if rate is None:
+            if not _usable_fx_rate(rate):
                 return 0.0   # unconvertible — contributes no flow
         else:
             rate = 1.0
@@ -2189,6 +2199,15 @@ def portfolio_history():
             pending_flows[tx["ticker"]] = (
                 pending_flows.get(tx["ticker"], 0.0) + tx_flow(tx)
             )
+
+        # Snap fractional residue to an exact flat. 0.1 + 0.2 − 0.3 is
+        # 5.55e-17 shares, not a holding: left alone it would price as a
+        # phantom position (a donut wedge, a bogus gain, a crushed TWR
+        # base). Snap ONLY the quantity — net_cost keeps the realized
+        # cost basis of the closed trade.
+        for symbol in net_qty:
+            if abs(net_qty[symbol]) <= FLAT_QTY_TOL:
+                net_qty[symbol] = 0.0
 
         # Sum each ticker's held quantity × its close price at this label
         # (× the live rate for USD tickers — one CAD line). Non-USD/CAD
@@ -2291,6 +2310,16 @@ def portfolio_history():
                 )
                 for symbol, held in net_qty.items()
             ):
+                # This label is discarded, so nothing here can be priced or
+                # flushed. Forget a flat symbol's stale close and trapped
+                # flows now: a round-trip or close on a trimmed bar must
+                # not leak into a later reopen (neither a months-old close
+                # to price against nor a net flow dumped onto a future
+                # bar).
+                for symbol in net_qty:
+                    if net_qty.get(symbol, 0.0) == 0.0:
+                        last_closes.pop(symbol, None)
+                        pending_flows.pop(symbol, None)
                 continue
             started = True
 
@@ -2331,6 +2360,17 @@ def portfolio_history():
                     flows_by_label.get(label, 0.0) + flow
                 )
 
+        # A snapped-flat symbol has no value at this label. Forget its
+        # carried-forward close so a later reopen cannot price against a
+        # stale one, and drop any flows still pending for a symbol that
+        # never priced at all (a round-trip on an unpriced ticker). The
+        # flush above already ran for every symbol that had a close, so
+        # popping both is safe and simple.
+        for symbol in net_qty:
+            if net_qty.get(symbol, 0.0) == 0.0:
+                last_closes.pop(symbol, None)
+                pending_flows.pop(symbol, None)
+
     # The plotted series may start later than the fetched axis (see the
     # leading-edge guard above). Values, costs, flows and every consumer
     # below (TWR, comparisons) must share that same trimmed label list.
@@ -2344,6 +2384,41 @@ def portfolio_history():
     # never a 0/0 NaN.
     flows = [flows_by_label.get(label, 0.0) for label in labels]
     index_values, twrr_pct = _time_weighted_return(values, flows)
+
+    # The TWR index starts at the first bar with a positive base and pads
+    # earlier bars with None. Benchmarks must share that axis: None before
+    # twr_start, rebased to 100 exactly at twr_start (a carried-forward
+    # close anchors a benchmark whose market was closed that day). When
+    # the index is null there is no TWR start, so the benchmark keeps the
+    # full-label rebase (twr_start = 0).
+    twr_start = 0
+    if index_values is not None:
+        twr_start = next(
+            (i for i, value in enumerate(index_values) if value is not None),
+            0,
+        )
+
+    def benchmark_values(symbol):
+        """Rebase one comparison onto the TWR index's own starting bar."""
+        closes = benchmark_histories.get(symbol, {})
+        if twr_start == 0:
+            return _rebase_series(labels, closes)
+        series = _rebase_series(labels, closes)
+        anchor = next(
+            (value for value in reversed(series[:twr_start + 1])
+             if value is not None),
+            None,
+        )
+        if anchor is not None:
+            return [None] * twr_start + [
+                100.0 * value / anchor if value is not None else None
+                for value in series[twr_start:]
+            ]
+        # No close on or before twr_start: start the benchmark at 100 on
+        # its first available bar after twr_start.
+        return [None] * twr_start + _rebase_series(
+            labels[twr_start:], closes
+        )
 
     payload = {
         "labels": labels, "values": values, "costs": costs,
@@ -2362,9 +2437,7 @@ def portfolio_history():
                 "symbol": symbol,
                 "values": (
                     None if symbol in benchmark_errors
-                    else _rebase_series(
-                        labels, benchmark_histories.get(symbol, {})
-                    )
+                    else benchmark_values(symbol)
                 ),
                 "error": benchmark_errors.get(symbol),
             }
@@ -2443,10 +2516,12 @@ def _portfolio_summary_data(portfolio_id, request_id):
     #   cost_stored: Σ (±price × qty + fee) × stored fx_rate — CAD cost of
     #               every transaction whose rate is a known fact. CAD rows
     #               carry fx_rate 1.0, so one formula serves both.
-    #   cost_unrated: Σ (±price × qty + fee) for USD rows whose fx_rate is NULL
-    #               (pre-feature rows, or Yahoo couldn't answer at insert
-    #               time). Their rate is genuinely unknown — they convert
-    #               at the LIVE rate as a documented per-request fallback.
+    #   cost_unrated: Σ (±price × qty + fee) for USD rows whose rate is not
+    #               a usable fact: NULL (pre-feature rows, or Yahoo couldn't
+    #               answer at insert time) OR a non-finite/non-positive
+    #               stored value. Their rate is genuinely unknown — they
+    #               convert at the LIVE rate as a documented per-request
+    #               fallback.
     #   A buy adds what was PAID including fees; a sell SUBTRACTS net proceeds.
     #   The
     #   gap between today's value and this net figure is the position's
@@ -2454,17 +2529,16 @@ def _portfolio_summary_data(portfolio_id, request_id):
     net_qty = {}
     cost_stored = {}
     cost_unrated = {}
-    has_unrated = False
     for tx in transactions:
         symbol = tx["ticker"]
         sign = 1 if tx["transaction_type"] == "BUY" else -1
         net_qty[symbol] = net_qty.get(symbol, 0) + sign * tx["qty"]
-        if tx["currency"] == "USD" and tx["fx_rate"] is None:
+        if tx["currency"] == "USD" \
+                and not _usable_fx_rate(tx["fx_rate"]):
             cost_unrated[symbol] = (
                 cost_unrated.get(symbol, 0.0)
                 + sign * tx["price"] * tx["qty"] + (tx["fee"] or 0)
             )
-            has_unrated = True
         else:
             # USD rows use their stored rate; every other currency uses 1
             # (CAD rows store exactly that; non-USD/CAD rows never reach a
@@ -2519,12 +2593,14 @@ def _portfolio_summary_data(portfolio_id, request_id):
     )
 
     # ONE live USDCAD rate for the whole response — fetched only when
-    # something actually needs converting (a USD-priced holding, or a
-    # legacy NULL-fx row needing the fallback). A CAD-only portfolio
-    # makes no FX call at all. If the rate is unavailable, USD holdings
-    # join "unpriced": without it there is no honest CAD number, and a
-    # fake 1:1 rate would quietly misstate the whole portfolio.
-    needs_live_rate = has_unrated or any(
+    # something actually needs converting (a USD-priced holding, or an
+    # unrated cost needing the fallback). A CAD-only portfolio makes no
+    # FX call at all. If the rate is unavailable, USD holdings join
+    # "unpriced": without it there is no honest CAD number, and a fake
+    # 1:1 rate would quietly misstate the whole portfolio.
+    needs_live_rate = any(
+        abs(value) > FLAT_QTY_TOL for value in cost_unrated.values()
+    ) or any(
         quote is not None and quote["currency"] == "USD"
         for quote in quotes.values()
     )
@@ -2565,10 +2641,26 @@ def _portfolio_summary_data(portfolio_id, request_id):
             )
             unpriced.append(symbol)
             continue
-        if currency == "USD" and live_rate is None:
+        if currency == "USD" and not _usable_fx_rate(live_rate):
             unpriced.append(symbol)   # no FX → no honest CAD number
             continue
+        unrated = cost_unrated.get(symbol, 0.0)
+        # An unrated USD cost still needs a usable live rate even when the
+        # QUOTE says CAD (the quote's currency decides the VALUE side, not
+        # which cost rows are unrated). Without one there is no honest CAD
+        # cost, so the whole symbol joins "unpriced" — the same
+        # all-or-nothing rule as the quote/FX gates above.
+        if currency != "USD" and abs(unrated) > FLAT_QTY_TOL \
+                and not _usable_fx_rate(live_rate):
+            unpriced.append(symbol)
+            continue
         value_rate = live_rate if currency == "USD" else 1.0
+        # Fractional residue is not a holding: 0.1 + 0.2 − 0.3 leaves
+        # 5.55e-17 shares, which must not become a phantom wedge, day
+        # move, or percentage base. Snap only the QUANTITY — the cost
+        # basis below keeps the realized trade.
+        if abs(held) <= FLAT_QTY_TOL:
+            held = 0.0
         # One value per ticker, computed ONCE: the headline total and the
         # donut's wedge must come from the same number, or a wedge could
         # disagree with the total it claims to be a fraction of.
@@ -2584,12 +2676,13 @@ def _portfolio_summary_data(portfolio_id, request_id):
         # NaN at worst.
         if held > 0:
             holdings.append({"ticker": symbol, "value": position_value})
-        # Cost: stored-rate amounts pass through; legacy unrated amounts
-        # (USD rows with fx_rate NULL) convert at the live rate.
+        # Cost: stored-rate amounts pass through; unrated amounts (NULL or
+        # unusable stored USD rates) convert at the live rate. Guard the
+        # multiplication so a CAD-only portfolio (live_rate None) never
+        # evaluates 0.0 * None.
         cost_basis += (
             cost_stored.get(symbol, 0.0)
-            + cost_unrated.get(symbol, 0.0)
-              * (live_rate if currency == "USD" else 1.0)
+            + (unrated * live_rate if unrated else 0.0)
         )
 
     unpriced.sort()  # stable, human-readable order for the tooltip
@@ -3091,7 +3184,10 @@ def portfolio_realized():
         # is 5.55e-17 — and an exact check would glue an unrated ancestry
         # to the ticker forever, poisoning every later row and the total
         # (regression locked by test_fractional_positions_still_go_flat).
-        if abs(pos["qty"]) < FLAT_QTY_TOL:
+        # The comparison is INCLUSIVE and the quantity is written back as
+        # exactly 0.0, so boundary dust cannot leak into a later position.
+        if abs(pos["qty"]) <= FLAT_QTY_TOL:
+            pos["qty"] = 0.0
             pos["cost_native"] = 0.0
             pos["cost_cad"] = 0.0
             pos["rated"] = True
@@ -3304,6 +3400,12 @@ def _classify_holding(by, profile, override):
     sector = profile.get("sector")
     if sector:
         return [(sector, 1.0)], None
+    # A fund with no mix data at all has NOT proven a zero equity sleeve,
+    # so its sector is unknown (assignable), not inapplicable. A fund
+    # whose asset mix proves no stocks/bonds (a pure bond/cash fund) is
+    # genuinely n/a below, as are non-equity instruments.
+    if quote_type in ("ETF", "MUTUALFUND") and asset_mix is None:
+        return [(UNKNOWN_WEDGE, 1.0)], "no sector data"
     if equity:
         return [(UNKNOWN_WEDGE, 1.0)], "no sector data"
     return [(NA_WEDGE, 1.0)], "sector not applicable"
@@ -3356,21 +3458,28 @@ def portfolio_allocation():
     # in pass 2 from live quotes.
     transactions = db.get_transactions(g.portfolio_id)
     net_qty = {}
-    currency_by_symbol = {}
     for tx in transactions:
         symbol = tx["ticker"]
         sign = 1 if tx["transaction_type"] == "BUY" else -1
         net_qty[symbol] = net_qty.get(symbol, 0) + sign * tx["qty"]
-        currency_by_symbol.setdefault(symbol, tx["currency"])
 
-    # Empty ledger → empty slices, empty unclassified, empty excluded.
-    if not net_qty:
+    # Only ACTIVE LONG holdings belong in an allocation: a short is a bet
+    # against, and a closed position (including fractional residue) is not
+    # a holding. Filtering here means closed/short tickers are never
+    # quoted, classified, or leaked into excluded[].
+    long_qty = {
+        symbol: qty for symbol, qty in net_qty.items()
+        if qty > FLAT_QTY_TOL
+    }
+
+    # Empty ledger (or nothing long) → empty slices, unclassified, excluded.
+    if not long_qty:
         return jsonify({"by": by, "currency": "CAD",
                         "slices": [], "unclassified": [], "excluded": []})
 
     # ── PASS 2: price the priced slice in CAD ───────────────────────────
-    # One quote per UNIQUE ticker, fetched in parallel — same pattern as
-    # portfolio_summary. Unpriced tickers join the excluded list.
+    # One quote per UNIQUE long ticker, fetched in parallel — same pattern
+    # as portfolio_summary. Unpriced tickers join the excluded list.
     def fetch_alloc_quote(symbol):
         try:
             return symbol, get_quote(symbol), None
@@ -3380,26 +3489,29 @@ def portfolio_allocation():
     quotes = {}
     quote_failures = []
     with ThreadPoolExecutor(
-        max_workers=min(len(net_qty), 8)
+        max_workers=min(len(long_qty), 8)
     ) as pool:
-        for symbol, quote, error_type in pool.map(fetch_alloc_quote, net_qty):
+        for symbol, quote, error_type in pool.map(fetch_alloc_quote,
+                                                  long_qty):
             quotes[symbol] = quote
             if error_type is not None:
                 quote_failures.append((symbol, error_type))
 
     _log_aggregate_degradation(
-        "market_quotes_degraded", "allocation", len(net_qty),
-        len(net_qty) - len(quote_failures), quote_failures,
+        "market_quotes_degraded", "allocation", len(long_qty),
+        len(long_qty) - len(quote_failures), quote_failures,
     )
 
     # ONE live USDCAD rate — fetched only when a USD holding needs
-    # converting. Same logic as portfolio_summary.
-    usd_tickers = sorted(
-        s for s, c in currency_by_symbol.items()
-        if c == "USD" and net_qty.get(s, 0) > 0
+    # converting. The QUOTE's currency is today's truth (the stored
+    # transaction currency can differ), so it decides here. Same logic as
+    # portfolio_summary.
+    needs_live_rate = any(
+        quote is not None and quote["currency"] == "USD"
+        for quote in quotes.values()
     )
     live_rate = None
-    if usd_tickers:
+    if needs_live_rate:
         try:
             live_rate = get_fx_rate("USD", "CAD")
         except Exception as exc:
@@ -3412,22 +3524,22 @@ def portfolio_allocation():
     # ── PASS 2.5: prefetch profiles in parallel ─────────────────────────
     # Profile dimensions consult get_profile once per eligible ticker
     # BEFORE pass 3 classifies. This is the exact set of symbols pass 3
-    # would call get_profile for (priced, long, supported currency, live
-    # rate present when USD) — an unsupported-currency or short ticker is
-    # excluded without ever touching the profile pool. Fetching here in
-    # parallel (≤8 workers, like the quotes) instead of serially inside the
-    # classification loop removes the slow Yahoo Ticker.info calls from the
-    # critical path. A fetch failure records None here; classification
-    # treats None as "couldn't fetch profile" — never fabricated metadata.
+    # would call get_profile for (priced, long, supported currency, usable
+    # live rate present when USD) — an unsupported-currency or USD ticker
+    # with an unusable rate is excluded without ever touching the profile
+    # pool. Fetching here in parallel (≤8 workers, like the quotes) instead
+    # of serially inside the classification loop removes the slow Yahoo
+    # Ticker.info calls from the critical path. A fetch failure records
+    # None here; classification treats None as "couldn't fetch profile" —
+    # never fabricated metadata.
     if profile_field is not None:
         profile_pool = sorted(
             symbol
-            for symbol, held in net_qty.items()
-            if held > 0
-            and quotes.get(symbol) is not None
+            for symbol, held in long_qty.items()
+            if quotes.get(symbol) is not None
             and quotes[symbol]["currency"] in ("USD", "CAD")
             and not (quotes[symbol]["currency"] == "USD"
-                     and live_rate is None)
+                     and not _usable_fx_rate(live_rate))
         )
     else:
         profile_pool = []
@@ -3476,7 +3588,7 @@ def portfolio_allocation():
     excluded = []      # [{ticker, reason}] — cannot contribute at all
     fund_degraded = 0  # profiles whose fund look-through fetch failed
 
-    for symbol, held in net_qty.items():
+    for symbol, held in long_qty.items():
         quote = quotes[symbol]
 
         # Unpriced: same excluded-from-every-sum rule as the summary.
@@ -3497,14 +3609,9 @@ def portfolio_allocation():
             excluded.append({"ticker": symbol,
                              "reason": f"unsupported currency: {currency}"})
             continue
-        if currency == "USD" and live_rate is None:
+        if currency == "USD" and not _usable_fx_rate(live_rate):
             excluded.append({"ticker": symbol,
                              "reason": "USDCAD rate unavailable"})
-            continue
-
-        # Long-only: a short is a bet against, not an allocation. It earns
-        # neither a slice nor an unclassified/excluded entry.
-        if held <= 0:
             continue
 
         value_rate = live_rate if currency == "USD" else 1.0
@@ -3534,7 +3641,8 @@ def portfolio_allocation():
         # Cap dimension: bucket the market cap (convert USD → CAD).
         if by == "cap":
             mc = profile.get("market_cap")
-            if currency == "USD" and live_rate is not None and mc is not None:
+            if currency == "USD" and _usable_fx_rate(live_rate) \
+                    and mc is not None:
                 mc = mc * live_rate
             bucket = _cap_bucket(mc)
             if bucket is None:
@@ -3554,7 +3662,8 @@ def portfolio_allocation():
         app.logger.warning(
             "event=market_fund_degraded request_id=%s operation=allocation "
             "dimension=%s degraded=%d total=%d",
-            g.request_id, by, fund_degraded, len(net_qty),
+            # Denominator matches the classified set: long holdings only.
+            g.request_id, by, fund_degraded, len(long_qty),
         )
 
     # ── PASS 4: build the response ──────────────────────────────────────
@@ -4141,7 +4250,12 @@ def log_transaction():
     # --- Ticker: same trim + uppercase normalization as the watchlist add
     # route — one canonical form everywhere ("aapl" and "AAPL" must match).
     # (The other four fields share validate_tx_fields with the PUT route.)
-    ticker = str(body.get("ticker", "")).strip().upper()
+    # A non-string value must not be stringified into a fake symbol
+    # ("TRUE", "123", "NONE", "[]", "{}"): require a real string.
+    raw_ticker = body.get("ticker")
+    if not isinstance(raw_ticker, str):
+        return jsonify({"error": "ticker is required"}), 400
+    ticker = raw_ticker.strip().upper()
     if not ticker:
         return jsonify({"error": "ticker is required"}), 400
 
@@ -4341,17 +4455,23 @@ def list_transactions():
         #   USD row, unquoted: needs only its STORED rate (the price is a
         #     past fact — it converts without any live data).
         if display == "CAD" and row_currency == "USD":
-            converts = (live_rate is not None) if quote is not None \
-                else (tx["fx_rate"] is not None)
+            # A quoted row converts only with a USABLE live rate; an
+            # unquoted row needs only its stored fact (the price is a past
+            # fact — it converts without live data). NaN/Inf/<=0 is the
+            # same as no rate.
+            converts = (
+                _usable_fx_rate(live_rate) if quote is not None
+                else _usable_fx_rate(tx["fx_rate"])
+            )
         else:
             converts = False
 
         if converts:
-            # The row's cost-side rate: its own stored fact, falling back
-            # to the live rate for legacy NULL rows (a quoted row implies
-            # live_rate is not None here, so the fallback always exists).
+            # The row's cost-side rate: its own stored fact when usable,
+            # else the live rate (a quoted row proved it usable above).
             row_rate = (
-                tx["fx_rate"] if tx["fx_rate"] is not None else live_rate
+                tx["fx_rate"] if _usable_fx_rate(tx["fx_rate"])
+                else live_rate
             )
             tx["display_currency"] = "CAD"
             tx["price_display"] = tx["price"] * row_rate
@@ -4537,7 +4657,7 @@ def list_transactions():
         converts = (
             display == "CAD"
             and quote["currency"] == "USD"
-            and live_rate is not None
+            and _usable_fx_rate(live_rate)
         )
         value_rate = live_rate if converts else 1.0
 
