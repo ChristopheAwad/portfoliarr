@@ -2645,12 +2645,14 @@ def _portfolio_summary_data(portfolio_id, request_id):
             unpriced.append(symbol)   # no FX → no honest CAD number
             continue
         unrated = cost_unrated.get(symbol, 0.0)
+        if abs(unrated) <= FLAT_QTY_TOL:
+            unrated = 0.0
         # An unrated USD cost still needs a usable live rate even when the
         # QUOTE says CAD (the quote's currency decides the VALUE side, not
         # which cost rows are unrated). Without one there is no honest CAD
         # cost, so the whole symbol joins "unpriced" — the same
         # all-or-nothing rule as the quote/FX gates above.
-        if currency != "USD" and abs(unrated) > FLAT_QTY_TOL \
+        if currency != "USD" and unrated != 0.0 \
                 and not _usable_fx_rate(live_rate):
             unpriced.append(symbol)
             continue

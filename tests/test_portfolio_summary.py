@@ -28,6 +28,7 @@
 #   - normal states: empty ledger and fully-sold portfolios return
 #     zeros with null percentages, not errors
 
+import json
 import pytest
 from types import SimpleNamespace
 
@@ -480,3 +481,60 @@ def test_fx_failure_puts_usd_holdings_in_unpriced(client, fake_market):
     assert body["unpriced"] == ["AAPL"]
     assert body["total_value"] == pytest.approx(510.0)   # RY.TO only
     assert body["cost_basis"] == pytest.approx(500.0)
+
+
+def test_dusty_unrated_usd_cost_on_cad_quote_does_not_crash_without_fx(
+    client, fake_market
+):
+    """A fractional round-trip in legacy fx_rate=NULL USD rows (0.1 + 0.2 - 0.3
+    at $10.10) leaves ~4.44e-16 residue in cost_unrated. On a CAD-quoted
+    ticker with no live FX rate, that sub-tolerance residue must be snapped to
+    0.0 rather than multiplying float * None (TypeError / HTTP 500)."""
+    seed_transaction(ticker="AAPL", date="2026-08-01", price=10.1, qty=0.1,
+                     tx_type="BUY", currency="USD", fx_rate=None)
+    seed_transaction(ticker="AAPL", date="2026-08-02", price=10.1, qty=0.2,
+                     tx_type="BUY", currency="USD", fx_rate=None)
+    seed_transaction(ticker="AAPL", date="2026-08-03", price=10.1, qty=0.3,
+                     tx_type="SELL", currency="USD", fx_rate=None)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", price=10.1,
+                                            previous_close=10.0,
+                                            currency="CAD")
+    # fx_rates intentionally empty so live_rate is None
+
+    resp = client.get("/api/portfolio/summary")
+    assert resp.status_code == 200
+    body = json.loads(resp.get_data(as_text=True))
+    json.dumps(body, allow_nan=False)
+    assert body["total_value"] == 0.0
+    assert body["cost_basis"] == 0.0
+    assert body["unpriced"] == []
+
+
+def test_dusty_unrated_usd_cost_on_cad_quote_does_not_leak_nan_fx(
+    client, fake_market
+):
+    """Same sub-tolerance cost_unrated residue alongside a USD holding whose
+    live FX rate returns NaN must not multiply residue * NaN into cost_basis."""
+    seed_transaction(ticker="AAPL", date="2026-08-01", price=10.1, qty=0.1,
+                     tx_type="BUY", currency="USD", fx_rate=None)
+    seed_transaction(ticker="AAPL", date="2026-08-02", price=10.1, qty=0.2,
+                     tx_type="BUY", currency="USD", fx_rate=None)
+    seed_transaction(ticker="AAPL", date="2026-08-03", price=10.1, qty=0.3,
+                     tx_type="SELL", currency="USD", fx_rate=None)
+    seed_transaction(ticker="MSFT", date="2026-08-01", price=100.0, qty=1.0,
+                     tx_type="BUY", currency="USD", fx_rate=1.35)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", price=10.1,
+                                            previous_close=10.0,
+                                            currency="CAD")
+    fake_market.quotes["MSFT"] = make_quote("MSFT", price=105.0,
+                                            previous_close=100.0,
+                                            currency="USD")
+    fake_market.fx_rates["USDCAD"] = float("nan")
+
+    resp = client.get("/api/portfolio/summary")
+    assert resp.status_code == 200
+    body = json.loads(resp.get_data(as_text=True))
+    json.dumps(body, allow_nan=False)
+    assert body["total_value"] == 0.0
+    assert body["cost_basis"] == 0.0
+    assert body["unpriced"] == ["MSFT"]
