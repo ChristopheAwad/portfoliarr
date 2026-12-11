@@ -771,8 +771,9 @@ Add a quiet, period-aware return directly above the dashboard chart while
 keeping the header's live `Today` and cost-based `Total` facts unchanged. Use
 the portfolio history endpoint's existing `twrr_pct`, not a first-to-last value
 delta, so buys and sells cannot fake performance. The readout follows the
-successfully painted 1D–MAX period in both Value and Performance modes, explains
-that deposits and withdrawals are excluded, and degrades honestly when no
+successfully painted 1D–MAX period in both Value and Performance modes, explained
+that deposits and withdrawals are excluded (caption dropped 2026-12-11;
+see note below), and degrades honestly when no
 return is computable. The ledger's daily columns remain daily.
 
 **Effort:** 1 day
