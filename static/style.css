@@ -1462,16 +1462,29 @@ a.logo { text-decoration: none; color: var(--text-primary); }
 .alloc-details-list li {
     margin: 2px 0;
 }
-/* The Details link reads as quiet card text, not a raw blue hyperlink:
-   muted at rest, accent + underline on hover, visible focus ring. */
+/* The Details control is a small quiet pill (owner request), not a raw
+   blue hyperlink: inset ground + hairline border at rest, accent
+   border/text on hover, visible focus ring. */
 #alloc-details-link {
+    display: inline-block;
+    padding: 4px 11px;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    background: var(--bg-inset);
     color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.4;
     text-decoration: none;
     cursor: pointer;
+    transition: background-color 150ms ease, color 150ms ease,
+                border-color 150ms ease;
 }
 #alloc-details-link:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent);
     color: var(--accent);
-    text-decoration: underline;
+    text-decoration: none;
 }
 #alloc-details-link:focus-visible {
     outline: 2px solid var(--accent);

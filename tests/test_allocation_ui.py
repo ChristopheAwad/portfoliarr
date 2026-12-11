@@ -217,7 +217,14 @@ def test_allocation_notes_collapse_into_expandable_details(client):
     link_rule = css.split("#alloc-details-link {", 1)[1].split("}", 1)[0]
     assert "var(--text-secondary)" in link_rule
     assert "text-decoration: none" in link_rule
-    assert "#alloc-details-link:hover" in css
+    # A small pill button (owner request: nicer than a bare text link) —
+    # inset ground + hairline border, accent border/text on hover.
+    assert "border-radius: 999px" in link_rule
+    assert "var(--bg-inset)" in link_rule
+    assert "var(--border-color)" in link_rule
+    hover_rule = css.split("#alloc-details-link:hover {", 1)[1].split(
+        "}", 1)[0]
+    assert "var(--accent)" in hover_rule
     assert "#alloc-details-link:focus-visible" in css
     # In-card stock-page links keep accent styling (dead
     # #alloc-unclassified rule removed with that element).
