@@ -569,10 +569,7 @@ function openModal({ title, message, wantsInput, placeholder = "",
 
         const actionsEl = document.createElement("div");
         actionsEl.className = "modal-actions";
-        const cancelBtn = document.createElement("button");
-        cancelBtn.type = "button"; // type="button": never a form submit
-        cancelBtn.className = "btn btn-quiet";
-        cancelBtn.textContent = cancelLabel;
+        let cancelBtn = null;
         let confirmBtn = null;
         let closeBtn = null;
         if (infoOnly) {
@@ -583,6 +580,10 @@ function openModal({ title, message, wantsInput, placeholder = "",
             closeBtn.textContent = "Close";
             actionsEl.append(closeBtn);
         } else {
+            cancelBtn = document.createElement("button");
+            cancelBtn.type = "button"; // type="button": never a form submit
+            cancelBtn.className = "btn btn-quiet";
+            cancelBtn.textContent = cancelLabel;
             confirmBtn = document.createElement("button");
             confirmBtn.type = "button";
             // danger=true hands the confirm button the destructive styling.
@@ -668,7 +669,9 @@ function openModal({ title, message, wantsInput, placeholder = "",
             if (event.target === overlay) finish(cancelResult);
         });
 
-        cancelBtn.addEventListener("click", () => finish(cancelResult));
+        if (cancelBtn) {
+            cancelBtn.addEventListener("click", () => finish(cancelResult));
+        }
         if (closeBtn) {
             closeBtn.addEventListener("click", () => finish(true));
         }
@@ -685,7 +688,7 @@ function openModal({ title, message, wantsInput, placeholder = "",
             inputEl.addEventListener("keydown", (event) => {
                 if (event.key === "Enter") {
                     event.preventDefault(); // no form here; Enter = confirm
-                    confirmBtn.click();
+                    confirmBtn?.click();
                 }
             });
         }

@@ -76,6 +76,7 @@ def test_excluded_note_element_exists(client):
     html = _read_html(client)
     assert 'id="alloc-details-row"' in html
     assert 'id="alloc-details-link"' in html
+    assert 'aria-haspopup="dialog"' in html
 
 
 def test_donut_card_has_pagination_and_position_counter(client):
@@ -215,9 +216,13 @@ def test_allocation_notes_collapse_into_expandable_details(client):
     # muted at rest, accent on hover, visible focus ring.
     link_rule = css.split("#alloc-details-link {", 1)[1].split("}", 1)[0]
     assert "var(--text-secondary)" in link_rule
-    assert "blue" not in link_rule
+    assert "text-decoration: none" in link_rule
     assert "#alloc-details-link:hover" in css
     assert "#alloc-details-link:focus-visible" in css
+    # In-card stock-page links keep accent styling (dead
+    # #alloc-unclassified rule removed with that element).
+    assert ".alloc-details-body a {" in css
+    assert "#alloc-unclassified" not in css
 
 
 def test_allocation_legend_text_uses_resolved_theme_color(client):

@@ -1109,8 +1109,8 @@ function setAllocState(state) {
     const messages = {
         loading: "Loading allocation\u2026",
         empty: "No open long holdings to allocate yet.",
-        excluded: "No priced long holdings to plot for this view. Excluded holdings are listed below.",
-        "no-classified": "No classified values for this view. Coverage and reasons are shown below.",
+        excluded: "No priced long holdings to plot for this view. Open Details below for the excluded holdings.",
+        "no-classified": "No classified values for this view. Coverage is shown above; open Details for the reasons.",
         unavailable: "Allocation unavailable right now.",
         stale: "Refreshing allocation with the latest prices\u2026",
         "stale-error": "Could not refresh allocation. Showing the last available result.",
@@ -1665,7 +1665,7 @@ function openAllocDetails() {
         allocLastExcluded.forEach((entry) => {
             const item = document.createElement("li");
             item.append(document.createTextNode(
-                `${entry.ticker}\\u2009—\\u2009${entry.reason || "excluded"}`
+                `${entry.ticker}\u2009—\u2009${entry.reason || "excluded"}`
             ));
             list.append(item);
         });

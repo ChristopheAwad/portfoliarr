@@ -395,6 +395,11 @@ def test_excluded_note_link_counts_and_dialog_lists_all():
     js.eval("openAllocDetails()")
     assert "AAA" in js.eval("lastInfoBody.textContent")
     assert "no sector data" in js.eval("lastInfoBody.textContent")
+    # Exact row text: thin-space separators, never literal escapes.
+    assert js.eval(
+        "lastInfoBody.children[1].children[0].textContent") == \
+        "AAA" + chr(0x2009) + chr(0x2014) + chr(0x2009) + "no sector data"
+    assert chr(92) not in js.eval("lastInfoBody.textContent")
     js.eval("updateAllocExcluded([])")
     assert js.eval("allocDetailsLinkEl.textContent") == ""
     assert js.eval("allocDetailsRowEl.style.display") == "none"

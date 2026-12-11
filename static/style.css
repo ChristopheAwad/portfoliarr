@@ -1477,6 +1477,19 @@ a.logo { text-decoration: none; color: var(--text-primary); }
     outline: 2px solid var(--accent);
     outline-offset: 2px;
 }
+/* Manual-classification stock links inside the card keep the accent
+   styling they had inline — never the UA-default blue. */
+.alloc-details-body a {
+    color: var(--accent);
+    text-decoration: none;
+}
+.alloc-details-body a:hover {
+    text-decoration: underline;
+}
+.alloc-details-body a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
 
 /* Segmented timeframe control. The tray is a recessed pill (inset
    background); the ACTIVE segment is the one raised piece of paper —
@@ -3822,13 +3835,6 @@ input[type="date"]::-moz-placeholder {
 .classification-status {
     font-size: 12px;
     color: var(--text-secondary);
-}
-#alloc-unclassified a {
-    color: var(--accent);
-    text-decoration: none;
-}
-#alloc-unclassified a:hover {
-    text-decoration: underline;
 }
 #telemetry-controls {
     margin-block: 0.65rem 1.25rem;
