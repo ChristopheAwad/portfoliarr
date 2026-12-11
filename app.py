@@ -2667,7 +2667,7 @@ def _portfolio_summary_data(portfolio_id, request_id):
         quote = quotes[symbol]
         if quote is None:
             unpriced.append(symbol)
-            if held > 0:
+            if held > FLAT_QTY_TOL:
                 _, reason = _cad_long_value(held, quote, live_rate)
                 allocation_excluded.append({"ticker": symbol,
                                             "reason": reason})
@@ -2683,14 +2683,14 @@ def _portfolio_summary_data(portfolio_id, request_id):
                 request_id, symbol, currency,
             )
             unpriced.append(symbol)
-            if held > 0:
+            if held > FLAT_QTY_TOL:
                 _, reason = _cad_long_value(held, quote, live_rate)
                 allocation_excluded.append({"ticker": symbol,
                                             "reason": reason})
             continue
         if currency == "USD" and not _usable_fx_rate(live_rate):
             unpriced.append(symbol)   # no FX → no honest CAD number
-            if held > 0:
+            if held > FLAT_QTY_TOL:
                 _, reason = _cad_long_value(held, quote, live_rate)
                 allocation_excluded.append({"ticker": symbol,
                                             "reason": reason})
@@ -2706,6 +2706,9 @@ def _portfolio_summary_data(portfolio_id, request_id):
         if currency != "USD" and unrated != 0.0 \
                 and not _usable_fx_rate(live_rate):
             unpriced.append(symbol)
+            if held > FLAT_QTY_TOL:
+                allocation_excluded.append(
+                    {"ticker": symbol, "reason": "USDCAD rate unavailable"})
             continue
         value_rate = live_rate if currency == "USD" else 1.0
         # The headline uses this native multiplication. The Ticker wedge
@@ -3911,7 +3914,6 @@ def portfolio_allocation():
         {"ticker": symbol, "reason": "; ".join(sorted(reasons))}
         for symbol, reasons in sorted(unclassified_reasons.items())
     ]
-    excluded.sort(key=lambda e: e["ticker"])
 
     return jsonify({
         "by": by,

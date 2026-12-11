@@ -569,6 +569,8 @@ def test_summary_allocation_coverage_skips_unusable_cad_values(
         "USDX": "USDCAD rate unavailable",
         "ZERO": "invalid price",
     }
+
+
 def test_dusty_unrated_usd_cost_on_cad_quote_does_not_crash_without_fx(
     client, fake_market
 ):
@@ -624,3 +626,38 @@ def test_dusty_unrated_usd_cost_on_cad_quote_does_not_leak_nan_fx(
     assert body["total_value"] == 0.0
     assert body["cost_basis"] == 0.0
     assert body["unpriced"] == ["MSFT"]
+
+
+def test_summary_dust_position_not_in_allocation_excluded(client, fake_market):
+    """Fractional residue (0.1 + 0.2 - 0.3) is flat, not a long: a dead
+    quote still lists it in headline `unpriced` (same as an exact flat),
+    but the allocation note must not name a phantom holding."""
+    seed_transaction(ticker="DUST", date="2026-08-01", price=100.0, qty=0.1)
+    seed_transaction(ticker="DUST", date="2026-08-02", price=100.0, qty=0.2)
+    seed_transaction(ticker="DUST", date="2026-08-03", price=100.0, qty=0.3,
+                     tx_type="SELL")
+    # DUST absent from quotes -> no quote
+
+    body = client.get("/api/portfolio/summary").get_json()
+    assert body["unpriced"] == ["DUST"]
+    assert body["allocation_excluded"] == []
+    assert body["holdings"] == []
+
+
+def test_summary_unrated_cost_fx_outage_names_allocation_exclusion(
+        client, fake_market):
+    """A CAD-quoted long with legacy unrated USD cost and no live FX rate
+    is skipped by the headline and the Ticker slice (no honest CAD
+    cost); the allocation note must name it so the coverage gap is
+    explained instead of silent."""
+    seed_transaction(ticker="NORT.TO", date="2026-08-01", price=50.0, qty=10,
+                     currency="USD", fx_rate=None)
+    fake_market.quotes["NORT.TO"] = make_quote(
+        "NORT.TO", price=55.0, previous_close=50.0, currency="CAD")
+    # fx_rates deliberately empty -> live_rate is None
+
+    body = client.get("/api/portfolio/summary").get_json()
+    assert body["unpriced"] == ["NORT.TO"]
+    assert body["holdings"] == []
+    assert body["allocation_excluded"] == [
+        {"ticker": "NORT.TO", "reason": "USDCAD rate unavailable"}]
