@@ -526,7 +526,7 @@ function icon(name, className) {
 // answer and lets this code paint real DOM for the question meanwhile.
 function openModal({ title, message, wantsInput, placeholder = "",
                      confirmLabel = "Confirm", cancelLabel = "Cancel",
-                     danger = false }) {
+                     danger = false, body = null, infoOnly = false }) {
     return new Promise((resolve) => {
         // Remember where focus was BEFORE we took over, so it can go back
         // when the modal closes (usually the very button that opened us).
@@ -548,9 +548,14 @@ function openModal({ title, message, wantsInput, placeholder = "",
         titleEl.className = "modal-title";
         titleEl.textContent = title;
 
-        const messageEl = document.createElement("p");
-        messageEl.className = "modal-message";
-        messageEl.textContent = message;
+        // Info cards pass a prebuilt BODY element (callers build it with
+        // createElement so tickers/reasons stay text-only); the classic
+        // dialogs pass a plain message string instead.
+        const messageEl = body || document.createElement("p");
+        if (!body) {
+            messageEl.className = "modal-message";
+            messageEl.textContent = message;
+        }
 
         // The prompt-only piece: a text field. Created only when asked
         // for, so a confirm dialog ships no stray input.
@@ -568,12 +573,23 @@ function openModal({ title, message, wantsInput, placeholder = "",
         cancelBtn.type = "button"; // type="button": never a form submit
         cancelBtn.className = "btn btn-quiet";
         cancelBtn.textContent = cancelLabel;
-        const confirmBtn = document.createElement("button");
-        confirmBtn.type = "button";
-        // danger=true hands the confirm button the destructive styling.
-        confirmBtn.className = danger ? "btn btn-danger" : "btn btn-primary";
-        confirmBtn.textContent = confirmLabel;
-        actionsEl.append(cancelBtn, confirmBtn);
+        let confirmBtn = null;
+        let closeBtn = null;
+        if (infoOnly) {
+            // Info card: one Close button, no question to answer.
+            closeBtn = document.createElement("button");
+            closeBtn.type = "button";
+            closeBtn.className = "btn btn-primary";
+            closeBtn.textContent = "Close";
+            actionsEl.append(closeBtn);
+        } else {
+            confirmBtn = document.createElement("button");
+            confirmBtn.type = "button";
+            // danger=true hands the confirm button the destructive styling.
+            confirmBtn.className = danger ? "btn btn-danger" : "btn btn-primary";
+            confirmBtn.textContent = confirmLabel;
+            actionsEl.append(cancelBtn, confirmBtn);
+        }
 
         dialog.append(titleEl, messageEl);
         if (inputEl) dialog.append(inputEl);
@@ -614,11 +630,11 @@ function openModal({ title, message, wantsInput, placeholder = "",
         // step past the dialog's last (or, with Shift+Tab, before its
         // first) control, it wraps to the other end instead; if focus
         // somehow ended up outside the dialog entirely, it's pulled back
-        // to the first control. The focusable set is exactly what this
-        // builder created, in DOM order: the optional input, then the two
-        // action buttons.
-        const focusables = inputEl ? [inputEl, cancelBtn, confirmBtn]
-                                   : [cancelBtn, confirmBtn];
+        // to the first control. The focusable set is every link, button,
+        // and input inside the dialog, in DOM order (body links first,
+        // then the action buttons).
+        const focusables = [...dialog.querySelectorAll(
+            "a[href], button, input")];
 
         function onKeyDown(event) {
             if (event.key === "Escape") {
@@ -653,7 +669,10 @@ function openModal({ title, message, wantsInput, placeholder = "",
         });
 
         cancelBtn.addEventListener("click", () => finish(cancelResult));
-        confirmBtn.addEventListener("click", () => {
+        if (closeBtn) {
+            closeBtn.addEventListener("click", () => finish(true));
+        }
+        if (confirmBtn) confirmBtn.addEventListener("click", () => {
             // The RAW input value, on purpose: trimming and casing are the
             // CALLER's policy (each call site normalizes to its own rules),
             // so the kit collects text but never interprets it.
@@ -674,7 +693,7 @@ function openModal({ title, message, wantsInput, placeholder = "",
         // Focus the first thing the user needs — the input for a prompt,
         // the confirm button for a confirm — AFTER the overlay is in the
         // DOM: an element that isn't rendered cannot take focus.
-        (inputEl || confirmBtn).focus();
+        (inputEl || confirmBtn || closeBtn).focus();
     });
 }
 
@@ -696,6 +715,13 @@ function showPrompt({ title, message, placeholder = "",
         title, message, placeholder, confirmLabel, danger,
         wantsInput: true,
     });
+}
+
+// An info card: title + a caller-built body element + one Close button.
+// Resolves true on Close, false on Escape/backdrop (callers ignore the
+// answer — the card is read-only).
+function showInfo({ title, body } = {}) {
+    return openModal({ title, body, infoOnly: true });
 }
 
 // ---------------------------------------------------------------------------

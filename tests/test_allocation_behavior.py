@@ -189,26 +189,27 @@ def test_paint_no_pie_for_unknown_only_but_keeps_coverage_and_reasons():
         "allocationSliceLabel", "allocationWedgeColors",
         "getSyntheticAllocationColors", "allocationPercent",
         "allocationLegendLabelColor", "updateAllocCoverage",
-        "appendAllocationNoteEntry", "appendAllocationMoreDetails",
+        "appendAllocationNoteEntry", "syncAllocDetailsLink",
+        "openAllocDetails",
         "updateAllocExcluded", "updateAllocUnclassified",
         "donutBorderColor", setup="""
         var allocCoverageEl = {textContent: '', title: '', style: {display: 'none'}};
-        var allocExcludedEl = {
-            children: [], textContent: '', title: '', style: {display: 'none'},
-            replaceChildren: function () { this.children = []; this.textContent = ''; },
-            append: function (n) {
-                this.children.push(n);
-                this.textContent += (n.textContent || '');
-            }
-        };
-        var allocUnclassifiedEl = {
-            children: [], textContent: '', style: {display: 'none'},
-            replaceChildren: function () { this.children = []; this.textContent = ''; },
-            append: function (n) {
-                this.children.push(n);
-                this.textContent += (n.textContent || '');
-            }
-        };
+        var allocDetailsRowEl = {style: {display: 'none'}};
+        var allocDetailsLinkEl = {textContent: ''};
+        var lastInfoBody = null;
+        var lastInfoTitle = '';
+        function showInfo(opts) {
+            lastInfoTitle = opts.title;
+            lastInfoBody = opts.body;
+        }
+        function findLinks(node, out) {
+            out = out || [];
+            (node.children || []).forEach(function (n) {
+                if (n.kind === 'a') out.push(n);
+                findLinks(n, out);
+            });
+            return out;
+        }
         var allocStatusEl = {textContent: '', hidden: false};
         var donutBoxEl = {hidden: true};
         var allocationCanvas = {};
@@ -217,7 +218,9 @@ def test_paint_no_pie_for_unknown_only_but_keeps_coverage_and_reasons():
         var lastAllocPayload = null;
         var MANUAL_CLASSIFICATION_DIMS =
             new Set(['country', 'sector', 'asset_class']);
-        var MAX_ALLOC_NOTE_ITEMS = 3;
+        var allocLastUnclassified = [];
+        var allocLastExcluded = [];
+        var allocLastUnclassifiedBy = null;
         var REDUCED_MOTION = false;
         var chartBuilds = 0;
         var chartUpdates = 0;
@@ -227,7 +230,11 @@ def test_paint_no_pie_for_unknown_only_but_keeps_coverage_and_reasons():
             },
             createElement: function (tag) {
                 return {kind: tag, href: '', textContent: '', title: '',
-                        className: ''};
+                        className: '', children: [],
+                        append: function (n) {
+                            this.children.push(n);
+                            this.textContent += (n.textContent || '');
+                        }};
             }
         };
         function getComputedStyle() {
@@ -310,8 +317,12 @@ def test_paint_no_pie_for_unknown_only_but_keeps_coverage_and_reasons():
     assert js.eval("allocationChart") is None
     assert js.eval("donutBoxEl.hidden") is True
     assert "0% classified" in js.eval("allocCoverageEl.textContent")
-    assert "ETH-USD" in js.eval("allocUnclassifiedEl.textContent")
-    assert "no country data" in js.eval("allocUnclassifiedEl.textContent")
+    assert js.eval("allocDetailsRowEl.style.display") == "block"
+    assert js.eval("allocDetailsLinkEl.textContent") == \
+        "Details (2 not classified)"
+    js.eval("openAllocDetails()")
+    assert "ETH-USD" in js.eval("lastInfoBody.textContent")
+    assert "no country data" in js.eval("lastInfoBody.textContent")
     assert "classif" in js.eval("allocStatusEl.textContent").lower()
 
     # No usable price: no pie, no weights, but ticker + reason listed.
@@ -321,8 +332,11 @@ def test_paint_no_pie_for_unknown_only_but_keeps_coverage_and_reasons():
     """)
     assert js.eval("allocationChart") is None
     assert js.eval("donutBoxEl.hidden") is True
-    assert "SOL" in js.eval("allocExcludedEl.textContent")
-    assert "couldn't be priced" in js.eval("allocExcludedEl.textContent")
+    assert js.eval("allocDetailsLinkEl.textContent") == \
+        "Details (1 excluded)"
+    js.eval("openAllocDetails()")
+    assert "SOL" in js.eval("lastInfoBody.textContent")
+    assert "couldn't be priced" in js.eval("lastInfoBody.textContent")
     assert js.eval("allocCoverageEl.style.display") == "none"
 
 
@@ -330,8 +344,9 @@ def test_paint_no_pie_for_unknown_only_but_keeps_coverage_and_reasons():
 # Notes: manual links only where they help, long lists collapse.
 # ---------------------------------------------------------------------------
 
-def test_excluded_note_updates_clears_and_expands_long_lists():
-    js = _engine("updateAllocExcluded", "appendAllocationExcludedDetails", setup="""
+def test_excluded_note_link_counts_and_dialog_lists_all():
+    js = _engine("updateAllocExcluded", "syncAllocDetailsLink",
+                 "openAllocDetails", setup="""
         function makeNoteNode(kind) {
             return {
                 kind: kind, href: '', textContent: '', title: '',
@@ -346,8 +361,22 @@ def test_excluded_note_updates_clears_and_expands_long_lists():
                 }
             };
         }
-        var allocExcludedEl = makeNoteNode('p');
-        allocExcludedEl.style = {display: 'none'};
+        var allocDetailsRowEl = {style: {display: 'none'}};
+        var allocDetailsLinkEl = {textContent: ''};
+        var lastInfoBody = null;
+        var lastInfoTitle = '';
+        function showInfo(opts) {
+            lastInfoTitle = opts.title;
+            lastInfoBody = opts.body;
+        }
+        function findLinks(node, out) {
+            out = out || [];
+            (node.children || []).forEach(function (n) {
+                if (n.kind === 'a') out.push(n);
+                findLinks(n, out);
+            });
+            return out;
+        }
         var document = {
             createTextNode: function (t) {
                 return {kind: 'text', textContent: t, title: '',
@@ -355,18 +384,22 @@ def test_excluded_note_updates_clears_and_expands_long_lists():
             },
             createElement: makeNoteNode
         };
-        var MAX_ALLOC_NOTE_ITEMS = 3;
+        var allocLastUnclassified = [];
+        var allocLastExcluded = [];
+        var allocLastUnclassifiedBy = null;
     """)
     js.eval('updateAllocExcluded([{ticker:"AAA",reason:"no sector data"}])')
-    assert "AAA" in js.eval("allocExcludedEl.textContent")
-    assert "no sector data" in js.eval("allocExcludedEl.textContent")
-    assert js.eval("allocExcludedEl.style.display") == "block"
+    assert js.eval("allocDetailsRowEl.style.display") == "block"
+    assert js.eval("allocDetailsLinkEl.textContent") == \
+        "Details (1 excluded)"
+    js.eval("openAllocDetails()")
+    assert "AAA" in js.eval("lastInfoBody.textContent")
+    assert "no sector data" in js.eval("lastInfoBody.textContent")
     js.eval("updateAllocExcluded([])")
-    assert js.eval("allocExcludedEl.textContent") == ""
-    assert js.eval("allocExcludedEl.style.display") == "none"
+    assert js.eval("allocDetailsLinkEl.textContent") == ""
+    assert js.eval("allocDetailsRowEl.style.display") == "none"
 
-    # The hidden tail is reachable on touch: native <details> content holds
-    # the complete ticker/reason list, not a title-only tooltip.
+    # Long lists open in full inside the card — no "+N more" ceiling.
     js.eval("""updateAllocExcluded([
         {ticker:'A',reason:'no quote'},
         {ticker:'B',reason:'no quote'},
@@ -374,14 +407,13 @@ def test_excluded_note_updates_clears_and_expands_long_lists():
         {ticker:'D',reason:'no quote'},
         {ticker:'E',reason:'unsupported currency'}
     ])""")
-    assert "+2 more" in js.eval("allocExcludedEl.textContent")
-    details = ("allocExcludedEl.children.filter(function (n) { "
-               "return n.className === 'alloc-note-details'; })[0]")
-    assert js.eval(details + ".kind") == "details"
-    details_text = js.eval(details + ".textContent")
-    assert "+2 more" in details_text
-    assert "D" in details_text and "E" in details_text
-    assert "unsupported currency" in details_text
+    assert js.eval("allocDetailsLinkEl.textContent") == \
+        "Details (5 excluded)"
+    js.eval("openAllocDetails()")
+    body_text = js.eval("lastInfoBody.textContent")
+    assert "+2 more" not in body_text
+    assert "no quote" in body_text
+    assert "unsupported currency" in body_text
 
     src = MAIN.read_text()
     switch = src.split('document.addEventListener("portfoliochange", () => {', 1)[1]
@@ -391,7 +423,7 @@ def test_excluded_note_updates_clears_and_expands_long_lists():
     assert 'setAllocState(hasPortfolio ? "loading" : "unavailable")' in switch
 
 
-def test_unclassified_note_links_only_for_manual_dimensions():
+def test_unclassified_dialog_links_only_for_manual_dimensions():
     setup = """
         function makeNoteNode(kind) {
             return {
@@ -407,8 +439,22 @@ def test_unclassified_note_links_only_for_manual_dimensions():
                 }
             };
         }
-        var allocUnclassifiedEl = makeNoteNode('p');
-        allocUnclassifiedEl.style = {display: 'none'};
+        var allocDetailsRowEl = {style: {display: 'none'}};
+        var allocDetailsLinkEl = {textContent: ''};
+        var lastInfoBody = null;
+        var lastInfoTitle = '';
+        function showInfo(opts) {
+            lastInfoTitle = opts.title;
+            lastInfoBody = opts.body;
+        }
+        function findLinks(node, out) {
+            out = out || [];
+            (node.children || []).forEach(function (n) {
+                if (n.kind === 'a') out.push(n);
+                findLinks(n, out);
+            });
+            return out;
+        }
         var document = {
             createTextNode: function (t) {
                 return {kind: 'text', textContent: t, title: '',
@@ -418,26 +464,32 @@ def test_unclassified_note_links_only_for_manual_dimensions():
         };
         var MANUAL_CLASSIFICATION_DIMS =
             new Set(['country', 'sector', 'asset_class']);
-        var MAX_ALLOC_NOTE_ITEMS = 3;
+        var allocLastUnclassified = [];
+        var allocLastExcluded = [];
+        var allocLastUnclassifiedBy = null;
     """
     js = _engine("updateAllocUnclassified", "appendAllocationNoteEntry",
-                 "appendAllocationMoreDetails", setup=setup)
+                 "syncAllocDetailsLink", "openAllocDetails", setup=setup)
     js.eval('updateAllocUnclassified([{ticker:"VEQT.TO",reason:"no country data"}], "country")')
-    assert js.eval("allocUnclassifiedEl.style.display") == "block"
-    assert js.eval("allocUnclassifiedEl.children.some(function (n) { return n.kind === 'a'; })") is True
-    assert "VEQT.TO" in js.eval("allocUnclassifiedEl.textContent")
-    assert "no country data" in js.eval("allocUnclassifiedEl.textContent")
+    assert js.eval("allocDetailsRowEl.style.display") == "block"
+    assert js.eval("allocDetailsLinkEl.textContent") == \
+        "Details (1 not classified)"
+    js.eval("openAllocDetails()")
+    assert js.eval("findLinks(lastInfoBody).length") == 1
+    assert "VEQT.TO" in js.eval("lastInfoBody.textContent")
+    assert "no country data" in js.eval("lastInfoBody.textContent")
     assert "open the stock page" in js.eval(
-        "allocUnclassifiedEl.children.filter(function (n) { return n.kind === 'a'; })[0].title"
-    )
+        "findLinks(lastInfoBody)[0].title")
+    assert "/stock/VEQT.TO#classification-card" in js.eval(
+        "findLinks(lastInfoBody)[0].href")
 
     js.eval('updateAllocUnclassified([{ticker:"NOCAP",reason:"no market-cap data"}], "cap")')
-    assert js.eval("allocUnclassifiedEl.children.some(function (n) { return n.kind === 'a'; })") is False
-    assert "NOCAP" in js.eval("allocUnclassifiedEl.textContent")
-    assert "no market-cap data" in js.eval("allocUnclassifiedEl.textContent")
+    js.eval("openAllocDetails()")
+    assert js.eval("findLinks(lastInfoBody).length") == 0
+    assert "NOCAP" in js.eval("lastInfoBody.textContent")
+    assert "no market-cap data" in js.eval("lastInfoBody.textContent")
 
-    # Many positions collapse to native details. Both links and reasons are
-    # inside the expandable body, so touch users can read the hidden tail.
+    # Long lists open in full inside the card, links included.
     js.eval("""updateAllocUnclassified([
         {ticker:'A',reason:'no country data'},
         {ticker:'B',reason:'no country data'},
@@ -445,22 +497,19 @@ def test_unclassified_note_links_only_for_manual_dimensions():
         {ticker:'D',reason:'no country data'},
         {ticker:'E',reason:'country not applicable'}
     ], 'country')""")
-    details = ("allocUnclassifiedEl.children.filter(function (n) { "
-               "return n.className === 'alloc-note-details'; })[0]")
-    assert js.eval(details + ".kind") == "details"
-    details_text = js.eval(details + ".textContent")
-    assert "+2 more" in details_text
-    assert "D" in details_text and "E" in details_text
-    assert "country not applicable" in details_text
-    assert js.eval(
-        details + ".children.some(function (n) { return n.kind === 'a'; })"
-    ) is True
+    assert js.eval("allocDetailsLinkEl.textContent") == \
+        "Details (5 not classified)"
+    js.eval("openAllocDetails()")
+    body_text = js.eval("lastInfoBody.textContent")
+    assert "+2 more" not in body_text
+    assert "country not applicable" in body_text
+    assert js.eval("findLinks(lastInfoBody).length") == 5
     js.eval("updateAllocUnclassified([], 'country')")
-    assert js.eval("allocUnclassifiedEl.style.display") == "none"
-    assert js.eval("allocUnclassifiedEl.children.length") == 0
+    assert js.eval("allocDetailsRowEl.style.display") == "none"
+    assert js.eval("allocDetailsLinkEl.textContent") == ""
 
 
-def test_unclassified_heading_is_neutral_when_not_applicable_is_included():
+def test_unclassified_dialog_heading_is_neutral_when_not_applicable():
     """A reason saying "not applicable" is a coverage gap, not a failed
     classification; use the neutral heading for that note."""
     setup = """
@@ -478,8 +527,22 @@ def test_unclassified_heading_is_neutral_when_not_applicable_is_included():
                 }
             };
         }
-        var allocUnclassifiedEl = makeNoteNode('p');
-        allocUnclassifiedEl.style = {display: 'none'};
+        var allocDetailsRowEl = {style: {display: 'none'}};
+        var allocDetailsLinkEl = {textContent: ''};
+        var lastInfoBody = null;
+        var lastInfoTitle = '';
+        function showInfo(opts) {
+            lastInfoTitle = opts.title;
+            lastInfoBody = opts.body;
+        }
+        function findLinks(node, out) {
+            out = out || [];
+            (node.children || []).forEach(function (n) {
+                if (n.kind === 'a') out.push(n);
+                findLinks(n, out);
+            });
+            return out;
+        }
         var document = {
             createTextNode: function (t) {
                 return {kind: 'text', textContent: t, title: '',
@@ -489,19 +552,21 @@ def test_unclassified_heading_is_neutral_when_not_applicable_is_included():
         };
         var MANUAL_CLASSIFICATION_DIMS =
             new Set(['country', 'sector', 'asset_class']);
-        var MAX_ALLOC_NOTE_ITEMS = 3;
+        var allocLastUnclassified = [];
+        var allocLastExcluded = [];
+        var allocLastUnclassifiedBy = null;
     """
     js = _engine("updateAllocUnclassified", "appendAllocationNoteEntry",
-                 "appendAllocationMoreDetails", setup=setup)
+                 "syncAllocDetailsLink", "openAllocDetails", setup=setup)
     js.eval('updateAllocUnclassified([{ticker:"BTC-USD",reason:"country not applicable"}], "country")')
-    text = js.eval("allocUnclassifiedEl.textContent")
-    assert text.startswith("Coverage details: ")
-    assert "Not classified:" not in text
+    js.eval("openAllocDetails()")
+    assert js.eval("lastInfoBody.children[0].textContent") == \
+        "Coverage details"
 
     js.eval('updateAllocUnclassified([{ticker:"ETH-USD",reason:"no country data"}], "country")')
-    text = js.eval("allocUnclassifiedEl.textContent")
-    assert text.startswith("Not classified: ")
-    assert "Coverage details:" not in text
+    js.eval("openAllocDetails()")
+    assert js.eval("lastInfoBody.children[0].textContent") == \
+        "Not classified"
 
 
 def test_legend_color_tracks_theme_and_refresh_is_static():

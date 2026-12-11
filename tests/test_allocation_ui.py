@@ -70,9 +70,12 @@ def test_donut_card_has_coverage_line(client):
 
 
 def test_excluded_note_element_exists(client):
-    """The donut card must have a container for the excluded-tickers note."""
+    """The donut card carries ONE details link (owner decision
+    2026-12-11): the excluded/unclassified reasons live in the card it
+    opens, not as inline lists under the donut."""
     html = _read_html(client)
-    assert 'id="alloc-excluded"' in html
+    assert 'id="alloc-details-row"' in html
+    assert 'id="alloc-details-link"' in html
 
 
 def test_donut_card_has_pagination_and_position_counter(client):
@@ -87,10 +90,11 @@ def test_donut_card_has_pagination_and_position_counter(client):
 
 
 def test_unclassified_note_element_exists(client):
-    """The donut card must have a container for the unclassified (#62) note,
-    distinct from the excluded note."""
+    """The old inline unclassified/excluded containers are gone — both
+    lists moved into the details card behind the link."""
     html = _read_html(client)
-    assert 'id="alloc-unclassified"' in html
+    assert 'id="alloc-unclassified"' not in html
+    assert 'id="alloc-excluded"' not in html
 
 
 def test_stock_page_has_classification_card(client):
@@ -105,14 +109,12 @@ def test_stock_page_has_classification_card(client):
 
 def test_allocation_notes_use_block_display(client):
     """The .alloc-excluded/.alloc-coverage classes set display:none as the
-    pre-JS default, so the notes must set display to "block" (setting ""
-    would fall back to none and hide them)."""
+    pre-JS default, so the coverage line and the details-link row must
+    set display to "block" (setting "" would fall back to none)."""
     src = _read_js("static/js/main.js")
-    assert 'allocUnclassifiedEl.style.display = "block"' in src
-    assert 'allocExcludedEl.style.display = "block"' in src
+    assert 'allocDetailsRowEl.style.display = "block"' in src
+    assert 'allocDetailsRowEl.style.display = "none"' in src
     assert 'allocCoverageEl.style.display = "block"' in src
-    assert 'allocUnclassifiedEl.style.display = "none"' in src
-    assert 'allocExcludedEl.style.display = "none"' in src
     assert 'allocCoverageEl.style.display = "none"' in src
 
 
@@ -180,31 +182,42 @@ def test_manual_classification_links_only_for_assignable_views(client):
     src = _read_js("static/js/main.js")
     assert "MANUAL_CLASSIFICATION_DIMS" in src
     assert '"country"' in src and '"sector"' in src and '"asset_class"' in src
-    assert "MANUAL_CLASSIFICATION_DIMS.has(by)" in src
-    unclassified = src.split(
-        "function updateAllocUnclassified(unclassified, by = null)", 1
-    )[1].split("\n}", 1)[0]
+    assert "MANUAL_CLASSIFICATION_DIMS.has(allocLastUnclassifiedBy)" in src
+    builder = src.split("function openAllocDetails()", 1)[1].split(
+        "\n}", 1)[0]
     helper = src.split("function appendAllocationNoteEntry", 1)[1].split(
         "\n}", 1)[0]
-    assert "appendAllocationNoteEntry(" in unclassified
+    assert "appendAllocationNoteEntry(" in builder
     assert "if (manual" in helper
     assert "#classification-card" in helper
     assert "open the stock page" in helper
 
 
 def test_allocation_notes_collapse_into_expandable_details(client):
-    """Small portfolios fit; longer lists use a native <details> element so
-    touch users can reveal every hidden exclusion or reason, not just a
-    hover-only title."""
+    """No inline lists under the donut (owner decision 2026-12-11): one
+    Details link opens an info card listing every unclassified and
+    excluded holding, built with the shared modal kit. The old
+    inline-slice + <details>+N-more rendering is gone."""
     src = _read_js("static/js/main.js")
-    assert "MAX_ALLOC_NOTE_ITEMS" in src
-    assert 'document.createElement("details")' in src
-    assert 'document.createElement("summary")' in src
-    assert "alloc-note-details" in src
+    common = _read_js("static/js/common.js")
+    assert "function showInfo(" in common
+    assert "function openAllocDetails()" in src
+    assert 'showInfo({ title: "Allocation details"' in src
+    assert "allocDetailsLinkEl" in src
+    assert 'document.createElement("ul")' in src
+    assert "MAX_ALLOC_NOTE_ITEMS" not in src
+    assert 'createElement("details")' not in src
     css = _read_css()
-    assert ".alloc-note-details" in css
-    assert ".alloc-note-details > summary" in css
-    assert "overflow-wrap: anywhere;" in css
+    assert ".alloc-details-body" in css
+    assert ".alloc-details-list" in css
+    assert ".alloc-note-details" not in css
+    # The link itself is quiet secondary text, not a raw blue hyperlink:
+    # muted at rest, accent on hover, visible focus ring.
+    link_rule = css.split("#alloc-details-link {", 1)[1].split("}", 1)[0]
+    assert "var(--text-secondary)" in link_rule
+    assert "blue" not in link_rule
+    assert "#alloc-details-link:hover" in css
+    assert "#alloc-details-link:focus-visible" in css
 
 
 def test_allocation_legend_text_uses_resolved_theme_color(client):

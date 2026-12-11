@@ -1041,8 +1041,8 @@ const donutBoxEl = allocationCanvas
 const allocPrevBtn = document.getElementById("alloc-prev");
 const allocNextBtn = document.getElementById("alloc-next");
 const allocLabelEl = document.getElementById("alloc-label");
-const allocExcludedEl = document.getElementById("alloc-excluded");
-const allocUnclassifiedEl = document.getElementById("alloc-unclassified");
+const allocDetailsRowEl = document.getElementById("alloc-details-row");
+const allocDetailsLinkEl = document.getElementById("alloc-details-link");
 const allocCoverageEl = document.getElementById("alloc-coverage");
 const allocDotsEl = document.getElementById("alloc-dots");
 const allocPositionEl = document.getElementById("alloc-position");
@@ -1054,9 +1054,12 @@ const allocStatusEl = document.getElementById("alloc-status");
 // dead end, and the approved labels do not imply an editor exists.
 const MANUAL_CLASSIFICATION_DIMS = new Set(["country", "sector", "asset_class"]);
 
-// Notes stay readable in the narrow sidebar: list the first few and put the
-// complete list in the " +N more" title instead of a wall of text.
-const MAX_ALLOC_NOTE_ITEMS = 3;
+// The last unclassified/excluded payloads, kept so the Details link can
+// rebuild the info card without refetching. Inline lists were dropped
+// (owner decision 2026-12-11): the card footer shows one link only.
+let allocLastUnclassified = [];
+let allocLastExcluded = [];
+let allocLastUnclassifiedBy = null;
 
 
 // The holdings/slices array the donut currently plots. The tooltip
@@ -1396,6 +1399,12 @@ if (allocNextBtn) {
         switchAllocView(allocViewIndex + 1);
     });
 }
+if (allocDetailsLinkEl) {
+    allocDetailsLinkEl.addEventListener("click", (event) => {
+        event.preventDefault();
+        openAllocDetails();
+    });
+}
 
 // Touch cleanup on the donut box: Chart.js has no touchend event in its
 // default list, so clear a tap's hover after the last finger lifts. The
@@ -1603,100 +1612,82 @@ function appendAllocationNoteEntry(container, entry, manual) {
     }
 }
 
-// Native <details> keeps the hidden tail reachable by touch and keyboard,
-// not just a hover-only title. Small and accessible beats a new panel.
-function appendAllocationMoreDetails(container, hidden, manual = false) {
-    const details = document.createElement("details");
-    details.className = "alloc-note-details";
-    const summary = document.createElement("summary");
-    summary.textContent = `+${hidden.length} more`;
-    details.append(summary);
-    hidden.forEach((entry, index) => {
-        if (index > 0) details.append(document.createTextNode("; "));
-        appendAllocationNoteEntry(details, entry, manual);
-    });
-    container.append(details);
+// One quiet link under the card replaces the inline note lists: hidden
+// when both lists are empty, labelled with counts otherwise. The full
+// lists live in the info card openAllocDetails builds on click.
+function syncAllocDetailsLink() {
+    if (!allocDetailsRowEl || !allocDetailsLinkEl) return;
+    const bits = [];
+    if (allocLastUnclassified.length > 0) {
+        bits.push(`${allocLastUnclassified.length} not classified`);
+    }
+    if (allocLastExcluded.length > 0) {
+        bits.push(`${allocLastExcluded.length} excluded`);
+    }
+    if (bits.length === 0) {
+        allocDetailsLinkEl.textContent = "";
+        allocDetailsRowEl.style.display = "none";
+        return;
+    }
+    allocDetailsLinkEl.textContent = `Details (${bits.join(", ")})`;
+    allocDetailsRowEl.style.display = "block";
 }
 
-function appendAllocationExcludedDetails(container, hidden) {
-    const details = document.createElement("details");
-    details.className = "alloc-note-details";
-    const summary = document.createElement("summary");
-    summary.textContent = `+${hidden.length} more`;
-    details.append(summary);
-    hidden.forEach((entry, index) => {
-        if (index > 0) details.append(document.createTextNode("; "));
-        details.append(document.createTextNode(
-            `${entry.ticker}\u2009\u2014\u2009${entry.reason || "excluded"}`
-        ));
-    });
-    container.append(details);
+function openAllocDetails() {
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "alloc-details-body";
+    if (allocLastUnclassified.length > 0) {
+        // Same neutral heading rule as the old inline note: any
+        // not-applicable reason makes it a coverage explanation.
+        const hasNotApplicable = allocLastUnclassified.some(
+            (entry) => /not applicable/i.test(entry.reason || "")
+        );
+        const heading = document.createElement("h4");
+        heading.textContent = hasNotApplicable
+            ? "Coverage details" : "Not classified";
+        bodyEl.append(heading);
+        const list = document.createElement("ul");
+        list.className = "alloc-details-list";
+        const manual = MANUAL_CLASSIFICATION_DIMS.has(allocLastUnclassifiedBy);
+        allocLastUnclassified.forEach((entry) => {
+            const item = document.createElement("li");
+            appendAllocationNoteEntry(item, entry, manual);
+            list.append(item);
+        });
+        bodyEl.append(list);
+    }
+    if (allocLastExcluded.length > 0) {
+        const heading = document.createElement("h4");
+        heading.textContent = "Excluded";
+        bodyEl.append(heading);
+        const list = document.createElement("ul");
+        list.className = "alloc-details-list";
+        allocLastExcluded.forEach((entry) => {
+            const item = document.createElement("li");
+            item.append(document.createTextNode(
+                `${entry.ticker}\\u2009—\\u2009${entry.reason || "excluded"}`
+            ));
+            list.append(item);
+        });
+        bodyEl.append(list);
+    }
+    showInfo({ title: "Allocation details", body: bodyEl });
 }
 
 function updateAllocExcluded(excluded) {
-    if (!allocExcludedEl) return;
-    allocExcludedEl.title = "";
-    if (excluded && excluded.length > 0) {
-        const parts = excluded.map(
-            (e) => `${e.ticker}\u2009\u2014\u2009${e.reason || "excluded"}`
-        );
-        const shown = parts.slice(0, MAX_ALLOC_NOTE_ITEMS);
-        const remaining = parts.length - shown.length;
-        allocExcludedEl.replaceChildren();
-        allocExcludedEl.append(document.createTextNode(
-            `Excludes ${shown.join("; ")}`
-        ));
-        if (remaining > 0) {
-            appendAllocationExcludedDetails(
-                allocExcludedEl, excluded.slice(MAX_ALLOC_NOTE_ITEMS)
-            );
-        }
-        // "block", not "": the .alloc-excluded class sets display:none as the
-        // pre-JS default, and clearing the inline style would fall back to it.
-        allocExcludedEl.style.display = "block";
-    } else {
-        allocExcludedEl.replaceChildren();
-        allocExcludedEl.style.display = "none";
-    }
+    allocLastExcluded = excluded || [];
+    syncAllocDetailsLink();
 }
 
 // The "unclassified" note (#62): tickers whose donut wedge is an n/a or
-// Unknown placeholder because the data is missing or does not apply. Only
-// country/sector/asset class have a manual editor on the stock page, so
-// other dimensions show a plain reason instead of a dead-end link. Long
-// lists collapse to native details to keep the narrow sidebar readable.
+// Unknown placeholder because the data is missing or does not apply. The
+// lists are no longer painted inline (owner decision 2026-12-11); this
+// stores the latest payload for the Details-link info card. Only
+// country/sector/asset class have a manual editor on the stock page.
 function updateAllocUnclassified(unclassified, by = null) {
-    if (!allocUnclassifiedEl) return;
-    if (unclassified && unclassified.length > 0) {
-        allocUnclassifiedEl.replaceChildren();
-        // "Not applicable" is a coverage gap, not a failed classification;
-        // use the neutral heading whenever that reason appears.
-        const hasNotApplicable = unclassified.some(
-            (entry) => /not applicable/i.test(entry.reason || "")
-        );
-        allocUnclassifiedEl.append(document.createTextNode(
-            hasNotApplicable ? "Coverage details: " : "Not classified: "
-        ));
-        const manual = MANUAL_CLASSIFICATION_DIMS.has(by);
-        const shown = unclassified.slice(0, MAX_ALLOC_NOTE_ITEMS);
-        shown.forEach((entry, index) => {
-            if (index > 0) {
-                allocUnclassifiedEl.append(document.createTextNode("; "));
-            }
-            appendAllocationNoteEntry(allocUnclassifiedEl, entry, manual);
-        });
-        if (unclassified.length > shown.length) {
-            appendAllocationMoreDetails(
-                allocUnclassifiedEl,
-                unclassified.slice(MAX_ALLOC_NOTE_ITEMS),
-                manual
-            );
-        }
-        allocUnclassifiedEl.style.display = "block";
-    } else {
-        allocUnclassifiedEl.replaceChildren();
-        allocUnclassifiedEl.style.display = "none";
-    }
+    allocLastUnclassified = unclassified || [];
+    allocLastUnclassifiedBy = by;
+    syncAllocDetailsLink();
 }
 
 function paintAllocation(slices, excluded, by = null, unclassified = [],

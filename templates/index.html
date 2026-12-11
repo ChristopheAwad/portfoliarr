@@ -309,8 +309,8 @@
                      Arrows and pagination dots cycle through 7 views; the
                      label and counter show the current page. The coverage
                      line explains how much of the priced long holdings the
-                     view classified; the excluded/unclassified notes list
-                     holdings and readable reasons. -->
+                     view classified; one Details link opens a card listing
+                     every unclassified and excluded holding with its reason. -->
                 <div class="card donut-card">
                     <div class="card-header">
                         <h3>Allocation</h3>
@@ -335,8 +335,9 @@
                         <span id="alloc-position" class="alloc-position"
                               aria-live="polite">1 / 7</span>
                     </nav>
-                    <div id="alloc-unclassified" class="alloc-excluded"></div>
-                    <div id="alloc-excluded" class="alloc-excluded"></div>
+                    <div id="alloc-details-row" class="alloc-excluded">
+                        <a href="#" id="alloc-details-link"></a>
+                    </div>
                 </div>
 
             </aside>
