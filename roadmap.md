@@ -760,7 +760,7 @@ the installation in a separate SQLite file with bounded retention.
 **Effort:** 3–5 days
 **Files:** `telemetry.py`, `app.py`, `db.py`, `templates/`, `static/`, `tests/`, `README.md`
 **Depends on:** #21, #61, #64 (shipped)
-**Status:** in progress
+**Status:** shipped 2026-11-20 (PR #117)
 
 ---
 
