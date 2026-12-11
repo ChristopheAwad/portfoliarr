@@ -1110,7 +1110,7 @@ function setAllocState(state) {
         loading: "Loading allocation\u2026",
         empty: "No open long holdings to allocate yet.",
         excluded: "No priced long holdings to plot for this view. Open Details below for the excluded holdings.",
-        "no-classified": "No classified values for this view. Coverage is shown above; open Details for the reasons.",
+        "no-classified": "No classified values for this view. Coverage is shown below; open Details for the reasons.",
         unavailable: "Allocation unavailable right now.",
         stale: "Refreshing allocation with the latest prices\u2026",
         "stale-error": "Could not refresh allocation. Showing the last available result.",
