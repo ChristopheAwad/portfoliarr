@@ -760,7 +760,7 @@ the installation in a separate SQLite file with bounded retention.
 **Effort:** 3–5 days
 **Files:** `telemetry.py`, `app.py`, `db.py`, `templates/`, `static/`, `tests/`, `README.md`
 **Depends on:** #21, #61, #64 (shipped)
-**Status:** in progress
+**Status:** shipped 2026-11-20 (PR #117)
 
 ---
 
@@ -771,14 +771,17 @@ Add a quiet, period-aware return directly above the dashboard chart while
 keeping the header's live `Today` and cost-based `Total` facts unchanged. Use
 the portfolio history endpoint's existing `twrr_pct`, not a first-to-last value
 delta, so buys and sells cannot fake performance. The readout follows the
-successfully painted 1D–MAX period in both Value and Performance modes, explains
-that deposits and withdrawals are excluded, and degrades honestly when no
+successfully painted 1D–MAX period in both Value and Performance modes, explained
+that deposits and withdrawals are excluded (caption dropped 2026-12-11;
+see note below), and degrades honestly when no
 return is computable. The ledger's daily columns remain daily.
 
 **Effort:** 1 day
 **Files:** `templates/index.html`, `static/js/common.js`, `static/js/main.js`, `static/style.css`, `tests/test_period_return_ui.py`
 **Depends on:** #13 (shipped) for `twrr_pct`
 **Status:** shipped 2026-09-21 (PR #63)
+**Note:** 2026-12-11: the deposits/withdrawals caption under the readout
+was dropped by owner decision. The readout label and value remain.
 
 ---
 
