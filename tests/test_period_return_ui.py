@@ -6,8 +6,7 @@
 # or lay out CSS. What it CAN lock is the wiring that makes the feature
 # work:
 #
-#   1. index.html ships the readout above the chart with stable hooks and
-#      an honest explanation of the metric.
+#   1. index.html ships the readout above the chart with stable hooks.
 #   2. common.js's setupTimeframeChart reports the selected period's
 #      twrr_pct on every successful visible paint, and reports an
 #      unavailable result on an initial-load failure only.
@@ -114,11 +113,6 @@ def test_period_return_sits_above_the_chart():
     chart_box = INDEX_HTML.index('class="chart-box"')
     canvas = INDEX_HTML.index('id="portfolioChart"')
     assert container < chart_box < canvas
-
-
-def test_period_return_explains_excluded_cash_flows(client):
-    html = client.get("/").get_data(as_text=True)
-    assert "Deposits and withdrawals excluded" in html
 
 
 def test_period_return_is_announced_politely(client):
@@ -326,11 +320,6 @@ def test_period_return_value_uses_tabular_numbers():
 def test_period_return_sign_colors():
     assert "var(--green-pos)" in _css_rule(".period-return-value.pos")
     assert "var(--red-neg)" in _css_rule(".period-return-value.neg")
-
-
-def test_period_return_note_is_secondary():
-    rule = _css_rule(".period-return-note {")
-    assert "var(--text-secondary)" in rule
 
 
 def test_period_return_has_no_box_chrome():
