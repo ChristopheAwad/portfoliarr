@@ -779,6 +779,8 @@ return is computable. The ledger's daily columns remain daily.
 **Files:** `templates/index.html`, `static/js/common.js`, `static/js/main.js`, `static/style.css`, `tests/test_period_return_ui.py`
 **Depends on:** #13 (shipped) for `twrr_pct`
 **Status:** shipped 2026-09-21 (PR #63)
+**Note:** 2026-12-11: the deposits/withdrawals caption under the readout
+was dropped by owner decision. The readout label and value remain.
 
 ---
 
