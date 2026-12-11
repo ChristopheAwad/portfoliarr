@@ -70,6 +70,11 @@ _name_cache = {}
 # quote cache made the same call; restarting re-warms it once).
 _HISTORY_TTL_SETTLED = 600    # seconds: settled date-spaced bars
 _HISTORY_TTL_LIVE = 120       # seconds: series including today's live bar
+# A SUCCESSFUL empty result is not reliable history: it is often a transient
+# provider gap, not "this ticker has no bars". Keep it only briefly (15s) so
+# the next chart click retries rather than serving a blank line for the full
+# normal TTL. A non-empty result keeps the normal TTL above.
+_HISTORY_TTL_EMPTY_S = 15
 _history_cache = {}
 
 # In-flight coordination: {(symbol, period_key): Future}. Same rule as
@@ -268,6 +273,23 @@ def _first_positive_finite(*values):
 #              the date keeps same-day bars from colliding in the
 #              {label: price} dict and sorts against transaction dates),
 #              plain "YYYY-MM-DD" for one-bar-per-day ranges.
+#   fold     — the bar size to rebuild when Yahoo returns only ONE bar for
+#              a long range. Some interlisted NEO quotes (CGL-C.NE,
+#              ZGLD.NE, ...) have hourly history but no daily/weekly/
+#              monthly aggregation, so get_history folds the listing's own
+#              1h bars to "day"/"week"/"month". Absent on intraday periods,
+#              which already fetch fine-grained bars.
+#   fallback_period — the hourly window used for that retry. Absent when
+#              the primary period itself fits; 5Y/MAX use "2y" because
+#              Yahoo caps hourly history at 730 days.
+#   fallback_on_empty — retry even when the primary reply has ZERO bars,
+#              not just one. MAX and YTD need this: yfinance rejects the
+#              literal period "max"/"ytd" for a symbol that advertises only
+#              short valid ranges, so the reply is empty rather than the
+#              one-bar gap.
+#   fallback_since_year_start — YTD's fallback fetches a full year because
+#              "ytd" itself is rejected; keep only bars from the CURRENT
+#              calendar year (a prior-year tail is not year-to-date).
 PERIOD_MAP = {
     "1D":  {"period": "1d",  "interval": "5m",  "intraday": True,
             "live": True,  "label": "%Y-%m-%d %H:%M"},
@@ -276,17 +298,21 @@ PERIOD_MAP = {
     "1M":  {"period": "1mo", "interval": "1h",  "intraday": False,
             "live": True,  "label": "%Y-%m-%d %H:%M"},
     "3M":  {"period": "3mo", "interval": "1d",  "intraday": False,
-            "live": False, "label": "%Y-%m-%d"},
+            "live": False, "label": "%Y-%m-%d", "fold": "day"},
     "6M":  {"period": "6mo", "interval": "1d",  "intraday": False,
-            "live": False, "label": "%Y-%m-%d"},
+            "live": False, "label": "%Y-%m-%d", "fold": "day"},
     "YTD": {"period": "ytd", "interval": "1d",  "intraday": False,
-            "live": False, "label": "%Y-%m-%d"},
+            "live": False, "label": "%Y-%m-%d", "fold": "day",
+            "fallback_period": "1y", "fallback_on_empty": True,
+            "fallback_since_year_start": True},
     "1Y":  {"period": "1y",  "interval": "1d",  "intraday": False,
-            "live": False, "label": "%Y-%m-%d"},
+            "live": False, "label": "%Y-%m-%d", "fold": "day"},
     "5Y":  {"period": "5y",  "interval": "1wk", "intraday": False,
-            "live": False, "label": "%Y-%m-%d"},
+            "live": False, "label": "%Y-%m-%d", "fold": "week",
+            "fallback_period": "2y"},
     "MAX": {"period": "max", "interval": "1mo", "intraday": False,
-            "live": False, "label": "%Y-%m-%d"},
+            "live": False, "label": "%Y-%m-%d", "fold": "month",
+            "fallback_period": "2y", "fallback_on_empty": True},
 }
 
 
@@ -1211,6 +1237,31 @@ def get_profile(symbol):
     return profile
 
 
+_FALLBACK_INTERVAL = "1h"
+_FOLD_LABEL_FORMATS = {
+    "day": "%Y-%m-%d",
+    "week": "%G-%V",   # ISO year-week keeps New Year's week together
+    "month": "%Y-%m",
+}
+
+
+def _valid_history_closes(df):
+    """Drop NaN and non-finite closes from a Yahoo history frame."""
+    valid = df["Close"].dropna()
+    return valid[valid.map(lambda value: _finite_number(value) is not None)]
+
+
+def _fold_hourly_closes(closes, fold):
+    """Fold hourly closes to the LAST close per day/week/month.
+
+    `fold` is PERIOD_MAP data, not an interval string, so the caller never
+    sniffs Yahoo's interval dialect. The returned index still points at a
+    real bar, and get_history's label format turns it into a plain date.
+    """
+    keys = list(closes.index.strftime(_FOLD_LABEL_FORMATS[fold]))
+    return closes.groupby(keys, sort=False).tail(1)
+
+
 def get_history(symbol, period_key):
     """Return a {label: close_price} dict for `symbol` over a timeframe.
 
@@ -1272,6 +1323,10 @@ def get_history(symbol, period_key):
     cache_key = (symbol, period_key)
     with _market_lock:
         entry = _history_cache.get(cache_key)
+        # An empty success expires on the short empty TTL on EVERY period:
+        # a transient gap must not blank the chart for the full window.
+        if entry and not entry["data"]:
+            ttl = _HISTORY_TTL_EMPTY_S
         if entry and (now - entry["fetched_at"]) < ttl:
             perf.record("market.get_history",
                         (time.perf_counter() - started) * 1000,
@@ -1305,7 +1360,8 @@ def get_history(symbol, period_key):
             # adjusted closes would show fake losses on dividend payers and a
             # scale break across splits. Raw closes are also what the planned
             # SPLIT rows (roadmap #46) need to fold correctly.
-            df = yf.Ticker(symbol).history(
+            ticker = yf.Ticker(symbol)
+            df = ticker.history(
                 period=timeframe["period"],
                 interval=timeframe["interval"],
                 auto_adjust=False,
@@ -1321,15 +1377,56 @@ def get_history(symbol, period_key):
         # dict. Vectorized ops replace the old iterrows() loop for speed:
         # dropna() removes NaN closes (same as the old continue), then
         # strftime on the index builds all labels at once.
-        valid = df["Close"].dropna()
-        valid = valid[
-            valid.map(lambda value: _finite_number(value) is not None)]
-        labels = valid.index.strftime(label_format)
-        result = dict(zip(labels, valid))
+        valid = _valid_history_closes(df)
+
+        # A single bar for a long range is Yahoo's "no series" signature
+        # for some interlisted NEO quotes: they have hourly bars but no
+        # daily/weekly/monthly aggregation (CGL-C.NE, ZGLD.NE, CASH.NE...).
+        # MAX and YTD can instead come back EMPTY because yfinance rejects
+        # the literal periods "max"/"ytd" for symbols that advertise only
+        # short valid ranges, so those periods also retry on zero bars.
+        # Retry the SAME listing with hourly bars and fold them to the
+        # requested bar size. Never borrow another exchange's listing: the
+        # NEO quote can trade at its own price. A failed retry keeps the
+        # sparse primary result instead of turning a success into a 404.
+        fold = timeframe.get("fold")
+        sparse = len(valid) == 1 or (
+            len(valid) == 0 and timeframe.get("fallback_on_empty"))
+        if fold is not None and sparse:
+            fallback_period = timeframe.get(
+                "fallback_period", timeframe["period"])
+            try:
+                fallback_df = ticker.history(
+                    period=fallback_period,
+                    interval=_FALLBACK_INTERVAL,
+                    auto_adjust=False,
+                )
+                fallback_valid = _valid_history_closes(fallback_df)
+                if len(fallback_valid) > len(valid):
+                    folded = _fold_hourly_closes(fallback_valid, fold)
+                    if timeframe.get("fallback_since_year_start") \
+                            and not folded.empty:
+                        year_start = f"{date.today().year}-01-01"
+                        folded = folded[
+                            folded.index.strftime("%Y-%m-%d") >= year_start]
+                    valid = folded
+            except Exception:
+                # Keep the sparse primary if the retry or the fold fails.
+                pass
+
+        if valid.empty:
+            # yfinance's empty frame uses a plain Index, so it has no
+            # strftime. An empty result is still a normal reply.
+            result = {}
+        else:
+            labels = valid.index.strftime(label_format)
+            result = dict(zip(labels, valid))
 
         # Cache the SUCCESS (an exception above never reaches this line).
-        # A successful empty dict is still a success and keeps the normal
-        # TTL, exactly as before.
+        # A successful empty dict is still a success, but it is cached
+        # under the short empty TTL (see _HISTORY_TTL_EMPTY_S): a transient
+        # provider gap retries soon instead of blanking the chart for the
+        # full normal window.
         with _market_lock:
             _history_cache[cache_key] = {
                 "data": result,

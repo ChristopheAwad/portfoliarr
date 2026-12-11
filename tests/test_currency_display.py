@@ -22,6 +22,8 @@
 # and `fake_market` (quotes/names/histories/stats + fx_rates/fx_on dicts,
 # patched AS APP.PY USES THEM — the golden mocking rule).
 
+import math
+
 import pytest
 
 import db
@@ -161,6 +163,83 @@ def test_fx_failure_degrades_usd_rows_to_native(client, fake_market):
     cad_row = by_ticker["RY.TO"]
     assert cad_row["display_currency"] == "CAD"
     assert cad_row["value"] == pytest.approx(510.0)
+
+
+@pytest.mark.parametrize(
+    "live_rate",
+    [float("nan"), float("inf"), 0.0, -1.0],
+    ids=["nan", "inf", "zero", "negative"],
+)
+def test_unusable_live_rate_falls_back_to_native_display(
+        client, fake_market, live_rate):
+    """A USDCAD rate that cannot convert (NaN/inf/zero/negative) is the
+    same as no rate. The quoted USD row must degrade to NATIVE display,
+    and its group aggregates must stay finite — never NaN/Inf."""
+    seed_transaction()
+    fake_market.quotes["AAPL"] = make_quote("AAPL", price=105.0,
+                                            previous_close=100.0,
+                                            currency="USD")
+    fake_market.fx_rates["USDCAD"] = live_rate
+
+    res = client.get("/api/transactions?currency=CAD")
+    assert res.status_code == 200
+    row = res.get_json()[0]
+    assert row["display_currency"] == "USD"
+    assert row["price_display"] == 100.0
+    assert row["value"] == pytest.approx(1050.0)
+    assert row["total_gain"] == pytest.approx(50.0)
+    assert row["day_gain"] == pytest.approx(50.0)
+    assert row["group_value"] == pytest.approx(1050.0)
+    assert row["group_day_gain"] == pytest.approx(50.0)
+    for key in ("value", "total_gain", "day_gain",
+                "group_value", "group_day_gain"):
+        assert math.isfinite(row[key]), key
+    assert b"NaN" not in res.data
+    assert b"Infinity" not in res.data
+
+
+@pytest.mark.parametrize(
+    "stored_rate", [float("nan"), 0.0], ids=["nan", "zero"]
+)
+def test_unusable_stored_fx_on_quoted_row_uses_live_rate(
+        client, fake_market, stored_rate):
+    """A stored 0.0 or NaN is not a conversion fact. On a quoted row the
+    live rate replaces it for BOTH sides, so the CAD price, value and cost
+    stay coherent and finite — never a zero-price row or NaN gain."""
+    seed_transaction(fx_rate=stored_rate)
+    seed_usd_market(fake_market)
+
+    res = client.get("/api/transactions?currency=CAD")
+    assert res.status_code == 200
+    row = res.get_json()[0]
+    assert row["display_currency"] == "CAD"
+    assert row["price_display"] == pytest.approx(100.0 * 1.35)
+    assert row["value"] == pytest.approx(105.0 * 10 * 1.35)
+    assert row["total_gain"] == pytest.approx((105.0 - 100.0) * 10 * 1.35)
+    assert row["group_value"] == pytest.approx(105.0 * 10 * 1.35)
+    assert row["group_cost_basis"] == pytest.approx(100.0 * 10 * 1.35)
+    assert row["group_day_gain"] == pytest.approx(5.0 * 10 * 1.35)
+    for key in ("price_display", "value", "total_gain", "group_value",
+                "group_cost_basis", "group_day_gain"):
+        assert math.isfinite(row[key]), key
+    assert b"NaN" not in res.data
+    assert b"Infinity" not in res.data
+
+
+@pytest.mark.parametrize(
+    "stored_rate", [float("nan"), 0.0], ids=["nan", "zero"]
+)
+def test_unusable_stored_fx_on_unquoted_row_stays_native(
+        client, fake_market, stored_rate):
+    """No quote AND no usable stored rate: nothing can convert honestly,
+    so the row keeps its native facts instead of showing a zero/NaN CAD
+    price."""
+    seed_transaction(fx_rate=stored_rate)
+    # no quote for AAPL
+
+    row = client.get("/api/transactions?currency=CAD").get_json()[0]
+    assert row["display_currency"] == "USD"
+    assert row["price_display"] == row["price"] == 100.0
 
 
 # ── NATIVE mode (what the toggle flips to) ────────────────────────────

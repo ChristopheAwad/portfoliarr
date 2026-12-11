@@ -135,11 +135,36 @@ function refreshPortfolioList() {
     return flight;
 }
 
+// A stalled response or body must not keep startup (and Retry) pending forever.
+const PORTFOLIO_LIST_TIMEOUT_MS = 10000;
+
 async function loadPortfolioList(generation) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer = null;
+    let onAbort = null;
+    let expired = false;
+    let rejectDeadline;
+    const deadline = new Promise((_, reject) => { rejectDeadline = reject; });
+    const expire = () => {
+        if (expired) return;
+        expired = true;
+        rejectDeadline(new Error("Portfolio list timeout"));
+    };
+    timer = setTimeout(() => {
+        if (controller) controller.abort();
+        expire();
+    }, PORTFOLIO_LIST_TIMEOUT_MS);
+    if (controller) {
+        onAbort = expire;
+        controller.signal.addEventListener("abort", onAbort);
+    }
     try {
-        const response = await fetch("/api/portfolios");
+        const response = await Promise.race([
+            fetch("/api/portfolios", controller ? { signal: controller.signal } : undefined),
+            deadline,
+        ]);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const list = await response.json();
+        const list = await Promise.race([response.json(), deadline]);
         // A superseded boot read follows the newer read instead of resolving
         // readiness before any current list has been published.
         if (generation !== portfolioListGeneration) return latestPortfolioListPromise;
@@ -184,6 +209,11 @@ async function loadPortfolioList(generation) {
             setPortfolioLoadStatus("Could not load portfolios. Try again.");
         }
         throw error;
+    } finally {
+        if (timer !== null) clearTimeout(timer);
+        if (controller && onAbort) {
+            controller.signal.removeEventListener("abort", onAbort);
+        }
     }
 }
 
@@ -1586,7 +1616,8 @@ function reconcileOverlays(replyBenchmarks, pickerSymbols) {
 function setupTimeframeChart(
     { canvas, buttonBar, datasetLabel, endpoint, defaultPeriod, onPeriodData,
       onPeriodSummary, onPaintComplete, onVisibleFailure, modeBar, getBenchmarks, comparisonReadout,
-      comparisonPrimaryLabel = datasetLabel, getScope = () => "global" }
+      comparisonPrimaryLabel = datasetLabel, getScope = () => "global",
+      chartStatus = null, chartRetry = null }
 ) {
     // Guard: the CDN could be unreachable (offline, blocked, down).
     // Without this, "new Chart(...)" would throw and kill EVERYTHING in
@@ -1637,6 +1668,78 @@ function setupTimeframeChart(
 
     function isLatestChartRequest(period, generation) {
         return chartRequestGenerations[period] === generation;
+    }
+
+    // A degraded history reply still has HTTP 200. "unavailable" means no
+    // held position priced at all (the chart must not replace a real one);
+    // "partial" means some priced and is drawn WITH a warning. Either way
+    // the reply must not be cached. The stock endpoint never sends this.
+    function isDegradedReply(reply) {
+        return Boolean(reply) && (
+            reply.valuation_status === "partial" ||
+            reply.valuation_status === "unavailable"
+        );
+    }
+
+    // The server names the tickers that kept a reply from being complete.
+    // Guard the shape: an older reply or the empty-axis path may omit it.
+    function unpricedSymbols(reply) {
+        if (!reply || !Array.isArray(reply.unpriced_symbols)) return [];
+        return reply.unpriced_symbols.filter(
+            (symbol) => typeof symbol === "string" && symbol.length > 0);
+    }
+
+    // The status line lives beside the period-return readout on the
+    // dashboard only. A stock chart passes no elements, so these helpers
+    // are inert there. `symbols`, when present, become stock-page links
+    // after `message`, so the warning names the culprit without adding a
+    // wall of text.
+    function setChartStatus(message, symbols = null) {
+        if (chartStatus) {
+            // Older Android WebViews may not support :has(), so the
+            // wrapper is hidden explicitly. Guard closest(): the Node
+            // chart harnesses use a plain fake node.
+            const line = chartStatus.closest
+                ? chartStatus.closest(".chart-status-line") : null;
+            if (message) {
+                // Unhide the live region BEFORE the text lands, so the
+                // new text is inside a visible node when it is set and
+                // aria-live announces it.
+                chartStatus.hidden = false;
+                if (line) line.hidden = false;
+                if (symbols && symbols.length) {
+                    const nodes = [document.createTextNode(message)];
+                    symbols.forEach((symbol, index) => {
+                        if (index) nodes.push(document.createTextNode(", "));
+                        const link = document.createElement("a");
+                        link.className = "chart-status-symbol";
+                        link.href = `/stock/${encodeURIComponent(symbol)}`;
+                        link.textContent = symbol;
+                        nodes.push(link);
+                    });
+                    nodes.push(document.createTextNode("."));
+                    chartStatus.replaceChildren(...nodes);
+                } else {
+                    chartStatus.textContent = message;
+                }
+            } else {
+                // Clear the text first, then hide the live region.
+                chartStatus.textContent = "";
+                chartStatus.hidden = true;
+                if (line) line.hidden = true;
+            }
+        }
+        if (chartRetry) chartRetry.hidden = !message;
+    }
+
+    // Retry must not fall back to a cache entry that predates the failed
+    // read. Remove this scope/period/comparison entry, then run the normal
+    // guarded visible refresh (which re-checks in-flight and generations).
+    function forgetCachedPeriod(period) {
+        const scope = getScope();
+        if (scope === null || scope === undefined) return;
+        const benchmarks = (getBenchmarks && getBenchmarks()) || [];
+        delete chartCache[JSON.stringify([scope, period, benchmarks])];
     }
 
     // The x-axis text plan: one entry per bar, "" = paint nothing there.
@@ -2653,6 +2756,7 @@ function setupTimeframeChart(
                 ? TTL_LIVE_MS : TTL_SETTLED_MS;
             const cached = chartCache[cacheKey];
             let data;
+            let degraded = false;
             if (cached && (Date.now() - cached.fetchedAt) < ttl) {
                 data = cached.data;
             } else {
@@ -2678,8 +2782,13 @@ function setupTimeframeChart(
                     flight.then(cleanup, cleanup);
                 }
                 data = await flight;
-                // An older same-period response must not replace fresher data.
-                if (scopeAtStart === scopeGeneration && scope === getScope() &&
+                degraded = isDegradedReply(data);
+                // A degraded 200 is not a complete chart. Never let it
+                // poison the cache: retry and later switches must fetch a
+                // real reply. An older same-period response must not replace
+                // fresher data either.
+                if (!degraded && scopeAtStart === scopeGeneration &&
+                    scope === getScope() &&
                     isLatestChartRequest(period, requestGeneration)) {
                     chartCache[cacheKey] = { data, fetchedAt: Date.now() };
                 }
@@ -2689,12 +2798,60 @@ function setupTimeframeChart(
 
             // Silent mode: fetch + cache only, don't repaint the chart.
             // Used by the pre-fetch loop to warm the cache without
-            // causing the visible chart to jump between timeframes.
+            // causing the visible chart to jump between timeframes. A
+            // degraded prefetch is dropped by the cache guard above.
             if (silent) return;
 
             // A slower, older request may finish after any newer visible
             // request, including another request for the SAME period.
             if (visibleGeneration !== visibleRequestGeneration) return;
+
+            // A PARTIAL reply still priced at least one held position, so
+            // it is drawn with a warning rather than discarded. Retry stays
+            // available and the reply is never cached (the cache guard
+            // above), so a later request can recover to a complete chart.
+            if (data.valuation_status === "partial") {
+                const symbols = unpricedSymbols(data);
+                const message = symbols.length
+                    ? `${period} chart is partial — could not price `
+                    : `${period} chart is partial — some holdings could not be priced.`;
+                return await schedulePaint(data, period, () =>
+                    scopeAtStart === scopeGeneration && scope === getScope() &&
+                    visibleGeneration === visibleRequestGeneration,
+                    { statusMessage: message,
+                      statusSymbols: symbols.length ? symbols : null });
+            }
+
+            // UNAVAILABLE (nothing priced anywhere in the window) is a
+            // visible failure: take the same path as an HTTP error, after
+            // every generation/scope guard and before any paint. A prior
+            // complete chart stays on screen with its readout; the status
+            // line names both timeframes.
+            if (degraded) {
+                const symbols = unpricedSymbols(data);
+                if (lastReply === null) {
+                    if (onVisibleFailure) onVisibleFailure();
+                    emitPeriodSummary(period, null);
+                    if (requestedMode !== mode) applyRequestedMode();
+                    setChartStatus(
+                        symbols.length
+                            ? `${period} unavailable — could not price `
+                            : `${period} unavailable.`,
+                        symbols.length ? symbols : null);
+                } else {
+                    failedComparisonSymbols = [
+                        ...((getBenchmarks && getBenchmarks()) || []),
+                    ];
+                    reconcileOverlaysOnFailure();
+                    if (requestedMode !== mode) repaintRequestedMode();
+                    const prefix =
+                        `Showing ${currentPeriod} data — ${period} unavailable.`;
+                    setChartStatus(
+                        symbols.length ? `${prefix} Could not price ` : prefix,
+                        symbols.length ? symbols : null);
+                }
+                return null;
+            }
 
             // Repaint with this reply — the render half of a refresh
             // lives in paint() below so the view toggle can reuse it
@@ -2757,7 +2914,9 @@ function setupTimeframeChart(
         }
     }
 
-    function schedulePaint(data, period, isCurrent, { reuseReply = false } = {}) {
+    function schedulePaint(data, period, isCurrent,
+            { reuseReply = false, statusMessage = null,
+              statusSymbols = null } = {}) {
         const ticket = { isCurrent, generation: ++paintGeneration,
             scope: getScope(), scopeGeneration };
         pendingPaint = ticket;
@@ -2782,6 +2941,11 @@ function setupTimeframeChart(
                     if (!reuseReply) failedComparisonSymbols = null;
                     applyRequestedMode();
                     paint(data, period);
+                    // Only an accepted visible-fetch paint sets the status:
+                    // null clears a notice, a partial reply passes its
+                    // warning. A view repaint passes reuseReply, and scope
+                    // invalidation clears it separately.
+                    if (!reuseReply) setChartStatus(statusMessage, statusSymbols);
                     syncTimeframeButtons(period);
                     const drawable = () => {
                         const area = chart.chartArea;
@@ -3096,6 +3260,19 @@ function setupTimeframeChart(
         refresh(period);
     });
 
+    // Retry the active request, not whatever button happens to be
+    // highlighted: the old chart and its button stay on screen while a
+    // newer period was unavailable. The cached entry is removed first so
+    // the retry always reaches the network, then the normal guarded
+    // refresh keeps every in-flight and generation rule.
+    if (chartRetry) {
+        chartRetry.addEventListener("click", () => {
+            const period = requestedPeriod;
+            forgetCachedPeriod(period);
+            refresh(period);
+        });
+    }
+
     // History is not part of the 60-second quote poll, but a failed initial
     // request must recover when a stale mobile tab reconnects or returns to
     // the foreground. A cache hit is useful too: paint() still forces the
@@ -3146,6 +3323,10 @@ function setupTimeframeChart(
             lastReply = null;
             failedComparisonSymbols = null;
             lastCosts = null;
+            // The old portfolio's previous close must not be drawn over the
+            // new scope's 1D line before its summary arrives.
+            prevClose = null;
+            setChartStatus(null);
             clearMeasurement();
             chart.data.labels = [];
             chart.data.datasets.forEach((dataset) => { dataset.data = []; });

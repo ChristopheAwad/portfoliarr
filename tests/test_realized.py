@@ -41,6 +41,7 @@ import pytest
 from types import SimpleNamespace
 
 import db
+import app as app_module
 
 
 # ── Helpers & fixtures ────────────────────────────────────────────────
@@ -351,6 +352,81 @@ def test_fractional_positions_still_go_flat(client, fake_names):
     assert rows[1]["degraded"] is not None
     assert rows[2]["degraded"] is None
     assert payload["total_realized"] is None   # round 2 poisons the total
+
+
+def test_fractional_long_close_then_short_opens_at_sell_price(
+        client, fake_names):
+    """A fractional long that closes to float dust must be treated as FLAT
+    before the next SELL. Otherwise the dust is 'covered' at a zero native
+    basis: the short-opening row reports avg_cost 0.0 and a phantom gain
+    on shares that never existed. The row's basis belongs to the SHORT it
+    really opens: the sell unit price, with zero realized at opening."""
+    seed(date="2026-08-01", price=100.0, qty=0.1, tx_type="BUY")
+    seed(date="2026-08-02", price=100.0, qty=0.2, tx_type="BUY")
+    seed(date="2026-08-03", price=120.0, qty=0.3, tx_type="SELL")
+    seed(date="2026-08-04", price=50.0, qty=1.0, tx_type="SELL")
+
+    payload = get_payload(client)
+    rows = sell_rows(payload)          # newest first: the short, then close
+    assert len(rows) == 2
+
+    short_row = rows[0]
+    assert short_row["avg_cost"] == pytest.approx(50.0)
+    assert short_row["realized"] == 0.0
+    assert short_row["realized_pct"] is None
+    assert short_row["degraded"] is None
+
+    close_row = rows[1]
+    assert close_row["avg_cost"] == pytest.approx(100.0)
+    assert close_row["realized"] == pytest.approx(0.3 * 20.0)
+    assert payload["total_realized"] == pytest.approx(6.0)
+
+
+def test_fractional_short_close_leaves_no_phantom_loss(client, fake_names):
+    """The mirror case: SELL 0.1 + SELL 0.2 opens a short, BUY 0.3 covers
+    it. Binary residue (-2.78e-17) must be wiped to exactly flat, or the
+    NEXT buy 'covers' that dust against a zeroed CAD pool and books a
+    tiny negative loss in total_realized. The totals must stay exact."""
+    seed(date="2026-08-01", price=1.0, qty=0.1, tx_type="SELL")
+    seed(date="2026-08-02", price=1.0, qty=0.2, tx_type="SELL")
+    seed(date="2026-08-03", price=1.0, qty=0.3, tx_type="BUY")
+    seed(date="2026-08-04", price=2.0, qty=1.0, tx_type="BUY")
+
+    payload = get_payload(client)
+    rows = sell_rows(payload)
+    assert len(rows) == 2
+    assert all(row["realized"] == 0.0 for row in rows)
+    assert all(row["avg_cost"] == pytest.approx(1.0) for row in rows)
+    assert payload["total_realized"] == 0.0
+    assert payload["total_realized"] >= 0.0
+
+
+def test_flat_tolerance_boundary_triggers_cleanup_and_resets_qty(
+        client, fake_names):
+    """abs(qty) == FLAT_QTY_TOL is flat too: the tolerance is inclusive.
+    A strict < lets a position resting exactly on the boundary survive, so
+    the next SELL covers its remaining shares instead of opening a short
+    at its own price. The cleanup must also write qty back to exactly 0.0
+    so no dust can leak into a later position."""
+    tol = app_module.FLAT_QTY_TOL
+    assert 2 * tol - tol == tol   # the boundary case, exactly
+
+    seed(date="2026-08-01", price=100.0, qty=2 * tol, tx_type="BUY")
+    seed(date="2026-08-02", price=120.0, qty=tol, tx_type="SELL")
+    seed(date="2026-08-03", price=110.0, qty=1.0, tx_type="SELL")
+
+    payload = get_payload(client)
+    rows = sell_rows(payload)          # newest first: the new short, then close
+    assert len(rows) == 2
+
+    short_row = rows[0]
+    assert short_row["avg_cost"] == pytest.approx(110.0)
+    assert short_row["realized"] == 0.0
+    assert short_row["realized_pct"] is None
+
+    close_row = rows[1]
+    assert close_row["realized"] == pytest.approx(tol * 20.0)
+    assert payload["total_realized"] == pytest.approx(tol * 20.0)
 
 
 # ── Shape, ordering, names, recompute-on-read ─────────────────────────

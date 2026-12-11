@@ -391,3 +391,107 @@ def test_stock_empty_primary_keeps_valid_benchmark_axis(client, fake_market):
     assert body["labels"] == ["2026-08-28", "2026-08-31"]
     assert body["values"] == [None, None]
     assert body["benchmarks"][0]["values"] == [100.0, 105.0]
+
+
+# ── Benchmarks align with the TWR index's leading `None` padding ──────
+#
+# A leading $0 portfolio bar (e.g. a same-day round-trip on the first
+# label) is padded as `None` in index_values. Benchmarks must share that
+# exact axis: `None` before the TWR start, rebased to 100 at twr_start.
+
+def _leading_zero_portfolio(fake_market):
+    """A $0 first label (round-trip) then a real holding on 08-31."""
+    seed_transaction(ticker="A", date="2026-08-28", price=100.0, qty=10.0)
+    seed_transaction(ticker="A", date="2026-08-28", price=100.0, qty=10.0,
+                     tx_type="SELL")
+    seed_transaction(ticker="A", date="2026-08-31", price=100.0, qty=10.0)
+    fake_market.histories["A"] = {
+        "2026-08-28": 100.0, "2026-08-31": 100.0, "2026-09-01": 110.0,
+    }
+
+
+def test_leading_zero_bar_benchmark_rebases_at_twr_start(
+        client, fake_market):
+    """The benchmark traded on twr_start (08-31). Its series is `None`
+    before twr_start and rebased to 100 on twr_start — not anchored at the
+    $0 label."""
+    _leading_zero_portfolio(fake_market)
+    fake_market.histories["SPY"] = {
+        "2026-08-28": 400.0, "2026-08-31": 420.0, "2026-09-01": 440.0,
+    }
+
+    body = client.get(
+        "/api/portfolio/history?period=5D&benchmark=SPY"
+    ).get_json()
+    assert body["labels"] == ["2026-08-28", "2026-08-31", "2026-09-01"]
+    assert body["values"] == pytest.approx([0.0, 1000.0, 1100.0])
+    benchmark = body["benchmarks"][0]["values"]
+    assert benchmark[0] is None
+    assert benchmark[1:] == pytest.approx([100.0, 440.0 / 420.0 * 100.0])
+    assert body["index_values"][0] is None
+    assert body["index_values"][1:] == pytest.approx([100.0, 110.0])
+
+
+def test_leading_zero_bar_benchmark_holiday_at_twr_start(
+        client, fake_market):
+    """The benchmark traded before twr_start but not on it (its market was
+    closed). The carried-forward close anchors it to 100 at twr_start, and
+    it stays `None` before twr_start."""
+    _leading_zero_portfolio(fake_market)
+    fake_market.histories["SPY"] = {
+        "2026-08-28": 400.0, "2026-09-01": 440.0,
+    }
+
+    body = client.get(
+        "/api/portfolio/history?period=5D&benchmark=SPY"
+    ).get_json()
+    assert body["labels"] == ["2026-08-28", "2026-08-31", "2026-09-01"]
+    benchmark = body["benchmarks"][0]["values"]
+    assert benchmark[0] is None
+    assert benchmark[1:] == pytest.approx([100.0, 110.0])
+
+
+def test_leading_zero_bar_benchmark_starts_after_twr_start(
+        client, fake_market):
+    """The benchmark has no close before its own first bar after twr_start:
+    `None` up to that bar, then 100 exactly there."""
+    _leading_zero_portfolio(fake_market)
+    fake_market.histories["SPY"] = {"2026-09-01": 440.0}
+
+    body = client.get(
+        "/api/portfolio/history?period=5D&benchmark=SPY"
+    ).get_json()
+    assert body["labels"] == ["2026-08-28", "2026-08-31", "2026-09-01"]
+    assert body["index_values"][0] is None
+    assert body["index_values"][1:] == pytest.approx([100.0, 110.0])
+    assert body["benchmarks"][0]["values"] == [None, None, 100.0]
+
+
+def test_null_index_rebases_benchmarks_from_label_zero(client, fake_market):
+    """Nothing chainable (a $0 bar, then one positive bar) leaves
+    index_values null. That falls back to twr_start = 0, so every benchmark
+    is still rebased across the full label axis; a failing benchmark keeps
+    null values plus its error."""
+    seed_transaction(ticker="A", date="2026-08-28", price=100.0, qty=10.0)
+    seed_transaction(ticker="A", date="2026-08-28", price=100.0, qty=10.0,
+                     tx_type="SELL")
+    seed_transaction(ticker="A", date="2026-08-31", price=100.0, qty=10.0)
+    fake_market.histories["A"] = {
+        "2026-08-28": 100.0, "2026-08-31": 100.0,
+    }
+    fake_market.histories["SPY"] = {
+        "2026-08-28": 400.0, "2026-08-31": 420.0,
+    }
+
+    body = client.get(
+        "/api/portfolio/history?period=5D&benchmark=SPY,QQQ"
+    ).get_json()
+    assert body["labels"] == ["2026-08-28", "2026-08-31"]
+    assert body["values"] == pytest.approx([0.0, 1000.0])
+    assert body["index_values"] is None
+    assert body["twrr_pct"] is None
+    assert body["benchmarks"][0]["symbol"] == "SPY"
+    assert body["benchmarks"][0]["values"] == pytest.approx([100.0, 105.0])
+    assert body["benchmarks"][0]["error"] is None
+    assert body["benchmarks"][1]["values"] is None
+    assert body["benchmarks"][1]["error"]

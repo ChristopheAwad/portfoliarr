@@ -28,6 +28,7 @@
 #   - normal states: empty ledger and fully-sold portfolios return
 #     zeros with null percentages, not errors
 
+import json
 import pytest
 from types import SimpleNamespace
 
@@ -280,6 +281,133 @@ def test_each_transaction_converts_at_its_own_stored_rate(client, fake_market):
     assert body["total_gain"] == pytest.approx(2835.0 - 2700.0)
 
 
+def test_fractional_close_is_flat_in_summary(client, fake_market):
+    """BUY 0.1 + BUY 0.2 then SELL 0.3 leaves 5.55e-17 shares — float
+    dust, not a holding. The summary must treat it as fully sold: no
+    value, no wedge, no percentage over a phantom base. The netted cost
+    basis still carries the realized gain, exactly as a sold-out integer
+    position does."""
+    seed_transaction(ticker="AAPL", price=100.0, qty=0.1, tx_type="BUY")
+    seed_transaction(ticker="AAPL", date="2026-08-02", price=100.0, qty=0.2,
+                     tx_type="BUY")
+    seed_transaction(ticker="AAPL", date="2026-08-03", price=120.0, qty=0.3,
+                     tx_type="SELL")
+    fake_market.quotes["AAPL"] = make_quote("AAPL", price=100.0,
+                                            previous_close=100.0)
+
+    body = client.get("/api/portfolio/summary").get_json()
+    assert body["total_value"] == 0.0
+    assert body["holdings"] == []
+    assert body["day_gain_pct"] is None
+    assert body["cost_basis"] == pytest.approx(-6.0)
+    assert body["unpriced"] == []
+
+
+def test_unrated_usd_cost_converts_with_live_rate_even_for_cad_quote(
+        client, fake_market):
+    """A legacy USD row (fx_rate NULL) stores its cost in USD. When the
+    LIVE quote says the security trades in CAD, the unrated USD cost still
+    needs the live USDCAD rate to become CAD — the quote's currency decides
+    the VALUE side, not which cost rows were unrated. 10 × 100 × 1.35."""
+    seed_transaction(ticker="AAPL", price=100.0, qty=10, currency="USD",
+                     fx_rate=None)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", price=105.0,
+                                            previous_close=100.0,
+                                            currency="CAD")
+    fake_market.fx_rates["USDCAD"] = 1.35
+
+    body = client.get("/api/portfolio/summary").get_json()
+    assert body["unpriced"] == []
+    assert body["total_value"] == pytest.approx(1050.0)
+    assert body["cost_basis"] == pytest.approx(1350.0)
+    assert body["total_gain"] == pytest.approx(-300.0)
+
+
+@pytest.mark.parametrize(
+    "live_rate",
+    [None, float("nan"), float("inf"), 0.0, -1.0],
+    ids=["missing", "nan", "inf", "zero", "negative"],
+)
+def test_unrated_usd_cost_without_usable_live_rate_is_unpriced(
+        client, fake_market, live_rate):
+    """Converting an unrated USD cost needs a rate that can actually
+    convert: finite and positive. A missing/NaN/inf/zero/negative rate is
+    'no honest CAD number', so the holding is unpriced and contributes to
+    NO sum — never a NaN or an invented 1:1 rate."""
+    seed_transaction(ticker="AAPL", price=100.0, qty=10, currency="USD",
+                     fx_rate=None)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", price=105.0,
+                                            previous_close=100.0,
+                                            currency="CAD")
+    if live_rate is not None:
+        fake_market.fx_rates["USDCAD"] = live_rate
+
+    res = client.get("/api/portfolio/summary")
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["unpriced"] == ["AAPL"]
+    assert body["total_value"] == 0.0
+    assert body["cost_basis"] == 0.0
+    assert b"NaN" not in res.data
+    assert b"Infinity" not in res.data
+
+
+@pytest.mark.parametrize(
+    "stored_rate", [float("nan"), 0.0], ids=["nan", "zero"]
+)
+def test_unusable_stored_usd_rate_falls_back_to_usable_live_rate(
+        client, fake_market, stored_rate):
+    """NaN and zero are not usable exchange rates. A stored row carrying
+    one must be treated like a legacy NULL row: its cost goes through
+    cost_unrated and converts at today's usable live rate — never a zero
+    or NaN cost basis."""
+    seed_transaction(ticker="AAPL", price=100.0, qty=10, currency="USD",
+                     fx_rate=stored_rate)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", price=105.0,
+                                            previous_close=100.0,
+                                            currency="USD")
+    fake_market.fx_rates["USDCAD"] = 1.35
+
+    res = client.get("/api/portfolio/summary")
+    body = res.get_json()
+    assert body["unpriced"] == []
+    assert body["total_value"] == pytest.approx(1417.5)
+    assert body["cost_basis"] == pytest.approx(1350.0)
+    assert b"NaN" not in res.data
+    assert b"Infinity" not in res.data
+
+
+@pytest.mark.parametrize(
+    "stored_rate", [float("nan"), 0.0], ids=["nan", "zero"]
+)
+@pytest.mark.parametrize(
+    "live_rate",
+    [None, float("nan"), float("inf"), 0.0, -1.0],
+    ids=["missing", "nan", "inf", "zero", "negative"],
+)
+def test_unusable_stored_rate_without_usable_live_rate_is_unpriced(
+        client, fake_market, stored_rate, live_rate):
+    """When both the stored rate and the live fallback are unusable, the
+    only honest answer is unpriced: exclude the holding from every sum.
+    A poisoned cost basis must never leak NaN/Inf into the reply."""
+    seed_transaction(ticker="AAPL", price=100.0, qty=10, currency="USD",
+                     fx_rate=stored_rate)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", price=105.0,
+                                            previous_close=100.0,
+                                            currency="USD")
+    if live_rate is not None:
+        fake_market.fx_rates["USDCAD"] = live_rate
+
+    res = client.get("/api/portfolio/summary")
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["unpriced"] == ["AAPL"]
+    assert body["total_value"] == 0.0
+    assert body["cost_basis"] == 0.0
+    assert b"NaN" not in res.data
+    assert b"Infinity" not in res.data
+
+
 def test_legacy_null_fx_rate_falls_back_to_live_rate(client, fake_market):
     """Pre-feature USD rows carry fx_rate NULL — 'rate unknown'. The cost
     basis then uses the LIVE rate for that row (a documented, per-request
@@ -441,3 +569,58 @@ def test_summary_allocation_coverage_skips_unusable_cad_values(
         "USDX": "USDCAD rate unavailable",
         "ZERO": "invalid price",
     }
+def test_dusty_unrated_usd_cost_on_cad_quote_does_not_crash_without_fx(
+    client, fake_market
+):
+    """A fractional round-trip in legacy fx_rate=NULL USD rows (0.1 + 0.2 - 0.3
+    at $10.10) leaves ~4.44e-16 residue in cost_unrated. On a CAD-quoted
+    ticker with no live FX rate, that sub-tolerance residue must be snapped to
+    0.0 rather than multiplying float * None (TypeError / HTTP 500)."""
+    seed_transaction(ticker="AAPL", date="2026-08-01", price=10.1, qty=0.1,
+                     tx_type="BUY", currency="USD", fx_rate=None)
+    seed_transaction(ticker="AAPL", date="2026-08-02", price=10.1, qty=0.2,
+                     tx_type="BUY", currency="USD", fx_rate=None)
+    seed_transaction(ticker="AAPL", date="2026-08-03", price=10.1, qty=0.3,
+                     tx_type="SELL", currency="USD", fx_rate=None)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", price=10.1,
+                                            previous_close=10.0,
+                                            currency="CAD")
+    # fx_rates intentionally empty so live_rate is None
+
+    resp = client.get("/api/portfolio/summary")
+    assert resp.status_code == 200
+    body = json.loads(resp.get_data(as_text=True))
+    json.dumps(body, allow_nan=False)
+    assert body["total_value"] == 0.0
+    assert body["cost_basis"] == 0.0
+    assert body["unpriced"] == []
+
+
+def test_dusty_unrated_usd_cost_on_cad_quote_does_not_leak_nan_fx(
+    client, fake_market
+):
+    """Same sub-tolerance cost_unrated residue alongside a USD holding whose
+    live FX rate returns NaN must not multiply residue * NaN into cost_basis."""
+    seed_transaction(ticker="AAPL", date="2026-08-01", price=10.1, qty=0.1,
+                     tx_type="BUY", currency="USD", fx_rate=None)
+    seed_transaction(ticker="AAPL", date="2026-08-02", price=10.1, qty=0.2,
+                     tx_type="BUY", currency="USD", fx_rate=None)
+    seed_transaction(ticker="AAPL", date="2026-08-03", price=10.1, qty=0.3,
+                     tx_type="SELL", currency="USD", fx_rate=None)
+    seed_transaction(ticker="MSFT", date="2026-08-01", price=100.0, qty=1.0,
+                     tx_type="BUY", currency="USD", fx_rate=1.35)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", price=10.1,
+                                            previous_close=10.0,
+                                            currency="CAD")
+    fake_market.quotes["MSFT"] = make_quote("MSFT", price=105.0,
+                                            previous_close=100.0,
+                                            currency="USD")
+    fake_market.fx_rates["USDCAD"] = float("nan")
+
+    resp = client.get("/api/portfolio/summary")
+    assert resp.status_code == 200
+    body = json.loads(resp.get_data(as_text=True))
+    json.dumps(body, allow_nan=False)
+    assert body["total_value"] == 0.0
+    assert body["cost_basis"] == 0.0
+    assert body["unpriced"] == ["MSFT"]
