@@ -7,23 +7,19 @@ import android.widget.RemoteViews
 import android.widget.RemoteViewsService
 import androidx.core.content.ContextCompat
 import com.portfoliarr.app.R
-import org.json.JSONArray
-import org.json.JSONObject
-
-/** One painted row: the symbol, its price text, its change text, and up/down. */
-private data class WatchlistRow(
-    val symbol: String,
-    val price: String,
-    val change: String,
-    val up: Boolean,
-)
 
 /**
  * Builds the watchlist widget's scrollable rows (#59) from the CACHED
  * payload only. It never performs network calls and never touches the
  * session — the Worker fetched and cached the data; this factory just
  * paints it. A symbol whose quote failed renders as "—" and stays in the
- * list, so the row set always matches the stored watchlist.
+ * list, so the row set always matches the stored watchlist. When the server
+ * truncated the list, one extra footer row says how many more were cut.
+ *
+ * The parsed payload is a single @Volatile reference, replaced wholesale on
+ * every dataset change: binder threads calling getViewAt/getCount copy the
+ * reference once and paint from that immutable snapshot, so a refresh can
+ * never tear a row set in half.
  */
 class WatchlistWidgetFactory(
     private val context: Context,
@@ -35,70 +31,79 @@ class WatchlistWidgetFactory(
         AppWidgetManager.INVALID_APPWIDGET_ID,
     )
 
-    private var rows: List<WatchlistRow> = emptyList()
+    @Volatile
+    private var parsed: WatchlistPayload.Parsed? = null
 
     override fun onCreate() {
         // Nothing to allocate; onDataSetChanged loads the cached payload.
     }
 
     override fun onDataSetChanged() {
-        rows = parse(WidgetStore(context).payload(appWidgetId))
-    }
-
-    private fun parse(payloadJson: String?): List<WatchlistRow> {
-        if (payloadJson.isNullOrBlank()) return emptyList()
-        return try {
-            val json = JSONObject(payloadJson)
-            val symbols = json.optJSONArray("symbols") ?: return emptyList()
-            val bySymbol = HashMap<String, JSONObject>()
-            val quotes: JSONArray = json.optJSONArray("quotes") ?: JSONArray()
-            for (i in 0 until quotes.length()) {
-                val quote = quotes.optJSONObject(i) ?: continue
-                bySymbol[quote.optString("symbol")] = quote
-            }
-            (0 until symbols.length()).mapNotNull { i ->
-                val symbol = symbols.optString(i)
-                if (symbol.isEmpty()) return@mapNotNull null
-                val quote = bySymbol[symbol]
-                if (quote == null) {
-                    WatchlistRow(symbol, "—", "", true)
-                } else {
-                    WatchlistRow(
-                        symbol,
-                        WatchlistFormat.priceText(
-                            quote.optDouble("price", 0.0),
-                            quote.optString("currency", "")),
-                        WatchlistFormat.changePercentText(
-                            if (quote.isNull("change_pct")) null
-                            else quote.optDouble("change_pct", 0.0)),
-                        WatchlistFormat.isUp(quote.optDouble("change", 0.0)),
-                    )
-                }
-            }
+        parsed = try {
+            val payload = WidgetStore(context).snapshot(appWidgetId).payload
+            payload?.let { WatchlistPayload.parse(it) }
         } catch (e: Exception) {
             // A corrupt cache is treated as "no data"; never crash the launcher.
-            emptyList()
+            null
         }
     }
 
-    override fun getCount(): Int = rows.size
+    override fun getCount(): Int {
+        val current = parsed ?: return 0
+        return current.rows.size + if (current.truncatedCount > 0) 1 else 0
+    }
 
     override fun getViewAt(position: Int): RemoteViews {
         val views = RemoteViews(
             context.packageName, R.layout.widget_watchlist_item)
-        val row = rows.getOrNull(position) ?: return views
+        val current = parsed ?: return views
+
+        if (position == current.rows.size && current.truncatedCount > 0) {
+            views.setTextViewText(
+                R.id.watchlist_item_symbol, "...and ${current.truncatedCount} more")
+            views.setTextViewText(R.id.watchlist_item_price, "")
+            views.setTextViewText(R.id.watchlist_item_change, "")
+            views.setTextColor(
+                R.id.watchlist_item_symbol,
+                ContextCompat.getColor(context, R.color.widget_text_muted))
+            views.setTextColor(
+                R.id.watchlist_item_change,
+                ContextCompat.getColor(context, R.color.widget_text_muted))
+            return views
+        }
+
+        val row = current.rows.getOrNull(position) ?: return views
         views.setTextViewText(R.id.watchlist_item_symbol, row.symbol)
-        views.setTextViewText(R.id.watchlist_item_price, row.price)
-        views.setTextViewText(R.id.watchlist_item_change, row.change)
+
+        if (row.price == null || row.currency == null) {
+            // The unavailable rendering for a symbol with no usable quote:
+            // same texts and neutral (up) tint the missing-quote path has
+            // always used, never a fabricated zero price.
+            views.setTextViewText(R.id.watchlist_item_price, "—")
+            views.setTextViewText(R.id.watchlist_item_change, "")
+            views.setTextColor(
+                R.id.watchlist_item_change,
+                ContextCompat.getColor(context, R.color.widget_up))
+            return views
+        }
+
+        views.setTextViewText(
+            R.id.watchlist_item_price,
+            WatchlistFormat.priceText(row.price, row.currency))
+        views.setTextViewText(
+            R.id.watchlist_item_change,
+            WatchlistFormat.changePercentText(row.changePct))
+        val up = row.change?.let { WatchlistFormat.isUp(it) } ?: true
         views.setTextColor(
             R.id.watchlist_item_change,
             ContextCompat.getColor(
                 context,
-                if (row.up) R.color.widget_up else R.color.widget_down))
+                if (up) R.color.widget_up else R.color.widget_down))
         return views
     }
 
-    override fun getLoadingView(): RemoteViews? = null
+    override fun getLoadingView(): RemoteViews =
+        RemoteViews(context.packageName, R.layout.widget_watchlist_item)
 
     override fun getViewTypeCount(): Int = 1
 
@@ -107,6 +112,6 @@ class WatchlistWidgetFactory(
     override fun hasStableIds(): Boolean = false
 
     override fun onDestroy() {
-        rows = emptyList()
+        parsed = null
     }
 }

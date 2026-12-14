@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Backup rules for API 31 and below (fullBackupContent). Excludes the
+     widget preferences file: it holds scoped widget tokens, which must
+     never leave this device in a cloud backup. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="portfoliarr_widget.xml"/>
+</full-backup-content>

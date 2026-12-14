@@ -74,6 +74,16 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    testOptions {
+        unitTests.all {
+            it.systemProperty(
+                "widgetFixturePath",
+                rootProject.projectDir.parentFile
+                    .resolve("tests/fixtures/widget_summary.json").absolutePath,
+            )
+        }
+    }
 }
 
 dependencies {
@@ -90,6 +100,7 @@ dependencies {
     // carry no android.* imports precisely so these run here, on a plain
     // JVM, instead of needing a device.
     testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }
 
 // Release packaging must fail closed. Validation runs as a task and again at

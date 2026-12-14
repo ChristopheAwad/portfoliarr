@@ -69,7 +69,28 @@ class WatchlistWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onDisabled(context: Context) {
-        WorkManager.getInstance(context).cancelUniqueWork(PERIODIC_WORK)
+        val workManager = WorkManager.getInstance(context)
+        workManager.cancelUniqueWork(PERIODIC_WORK)
+        workManager.cancelUniqueWork(IMMEDIATE_WORK)
+    }
+
+    override fun onRestored(
+        context: Context,
+        oldAppWidgetIds: IntArray,
+        newAppWidgetIds: IntArray,
+    ) {
+        super.onRestored(context, oldAppWidgetIds, newAppWidgetIds)
+        // The launcher moved a widget to a new id (restore/migrate): carry
+        // its config and cache across so the user need not reconnect.
+        val store = WidgetStore(context)
+        val count = minOf(oldAppWidgetIds.size, newAppWidgetIds.size)
+        for (index in 0 until count) {
+            store.migrateWidgetId(oldAppWidgetIds[index], newAppWidgetIds[index])
+        }
+        for (appWidgetId in newAppWidgetIds) {
+            WatchlistWidgetRenderer.render(context, appWidgetId)
+        }
+        refreshNow(context)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -93,7 +114,7 @@ class WatchlistWidgetProvider : AppWidgetProvider() {
                 .setConstraints(networkConstraints())
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
-                IMMEDIATE_WORK, ExistingWorkPolicy.REPLACE, request)
+                IMMEDIATE_WORK, ExistingWorkPolicy.KEEP, request)
         }
 
         private fun ensurePeriodic(context: Context) {

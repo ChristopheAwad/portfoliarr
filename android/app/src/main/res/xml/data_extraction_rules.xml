@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Data extraction rules for API 31 and above. Excludes the widget
+     preferences file from both cloud backup and device-to-device
+     transfer: it holds scoped widget tokens, which must never leave
+     this device. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="portfoliarr_widget.xml"/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="portfoliarr_widget.xml"/>
+    </device-transfer>
+</data-extraction-rules>

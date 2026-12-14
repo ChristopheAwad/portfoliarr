@@ -144,14 +144,20 @@ def test_android_hardening():
     manifest = open(
         "android/app/src/main/AndroidManifest.xml").read()
     assert 'usesCleartextTraffic="true"' in manifest
+    # Cloud backup / device transfer must never carry the widget tokens.
+    assert 'android:dataExtractionRules="@xml/data_extraction_rules"' in manifest
+    assert 'android:fullBackupContent="@xml/backup_rules"' in manifest
     main = open(
         "android/app/src/main/java/com/portfoliarr/app/MainActivity.kt"
     ).read()
     assert "allowFileAccess = false" in main
     assert "allowContentAccess = false" in main
-    assert "isAllowedUrl" in main
+    # The page-load check delegates to the pure ServerUrl page rule
+    # (grandfathered http(s) pages; javascript: never loads).
+    assert "isAllowedPageUrl" in main
     settings = open(
         "android/app/src/main/java/com/portfoliarr/app/SettingsActivity.kt"
     ).read()
-    assert "http://" in settings
-    assert "javascript:" in settings.lower()
+    # A typed server address gets the strict rule: https anywhere, or
+    # http only on a private/local host — enforced by ServerUrl.
+    assert "isAllowedServerUrl" in settings

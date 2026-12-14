@@ -239,6 +239,24 @@ def test_widget_summary_returns_cad_numbers(client, fake_market):
     assert body["total_gain_pct"] == pytest.approx(34.0 / 260.0 * 100)
 
 
+def test_widget_summary_matches_shared_fixture(client, fake_market):
+    """tests/fixtures/widget_summary.json is the exact body the Android
+    JVM contract test (WidgetSummaryContractTest) parses. Seeding the same
+    trade/quote/FX as test_widget_summary_returns_cad_numbers must produce
+    byte-for-byte the same JSON values, or the Kotlin fixture is lying."""
+    pid = main_portfolio_id()
+    db.add_transaction("AAPL", "2026-01-02", 100.0, 2.0, "USD", "BUY",
+                       1.3, portfolio_id=pid)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", 105.0, 100.0, "USD")
+    fake_market.fx_rates["USDCAD"] = 1.4
+
+    token = create_token(client).get_json()["token"]
+    body = client.get("/api/widget/summary", headers=auth(token)).get_json()
+    fixture = json.loads(
+        (ROOT / "tests/fixtures/widget_summary.json").read_text())
+    assert body == fixture
+
+
 def test_widget_summary_matches_portfolio_summary(client, fake_market):
     pid = main_portfolio_id()
     db.add_transaction("AAPL", "2026-01-02", 100.0, 2.0, "USD", "BUY",

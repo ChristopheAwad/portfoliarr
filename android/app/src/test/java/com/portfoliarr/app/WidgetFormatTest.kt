@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 /**
  * JVM tests for the widget's pure presentation helpers. They run in CI
@@ -70,6 +71,53 @@ class WidgetFormatTest {
             WidgetFormat.status(true, true, false))
         assertEquals(WidgetStatus.READY,
             WidgetFormat.status(true, true, true))
+    }
+
+    @Test
+    fun negativeZeroIsNormalizedToPositiveZero() {
+        // A server -0.0 must not paint "-0.00" or read as down: -0.0 >= 0
+        // is true, so the sign is "+", and the digits are plain 0.00.
+        assertEquals("0.00", WidgetFormat.formatMoney(-0.0))
+        assertEquals("+0.00", WidgetFormat.formatSignedMoney(-0.0))
+        assertEquals("+0.00 (+0.00%)", WidgetFormat.changeText(-0.0, -0.0))
+        assertTrue(WidgetFormat.isUp(-0.0))
+    }
+
+    @Test
+    fun moneyRoundsHalfUpAtTheBoundary() {
+        assertEquals("0.13", WidgetFormat.formatMoney(0.125))
+        assertEquals("0.38", WidgetFormat.formatMoney(0.375))
+        assertEquals("-0.13", WidgetFormat.formatMoney(-0.125))
+    }
+
+    @Test
+    fun percentIsNeverGrouped() {
+        assertEquals(
+            "+1,234.50 (+1234.50%)",
+            WidgetFormat.changeText(1234.5, 1234.5),
+        )
+        assertEquals(
+            "-1,234.50 (-1234.50%)",
+            WidgetFormat.changeText(-1234.5, -1234.5),
+        )
+    }
+
+    @Test
+    fun germanDefaultLocaleDoesNotChangeUsFormatting() {
+        // The widget pins Locale.US: a device set to German must still
+        // group with commas and point with dots, never "12.345,60".
+        val original = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals("12,345.60", WidgetFormat.formatMoney(12345.6))
+            assertEquals("-1,234.50", WidgetFormat.formatSignedMoney(-1234.5))
+            assertEquals(
+                "+1,234.50 (+1234.50%)",
+                WidgetFormat.changeText(1234.5, 1234.5),
+            )
+        } finally {
+            Locale.setDefault(original)
+        }
     }
 
     @Test

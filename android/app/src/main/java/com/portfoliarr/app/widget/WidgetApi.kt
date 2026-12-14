@@ -2,6 +2,8 @@ package com.portfoliarr.app.widget
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -34,6 +36,14 @@ object WidgetApi {
     private const val TIMEOUT_MS = 15_000
     private const val BEARER_PREFIX = "Bearer "
 
+    // A response body larger than this is never a widget payload we can
+    // paint; reading unbounded would let a hostile or broken server OOM a
+    // background worker. The whole read also has a hard deadline on top of
+    // the per-socket timeouts, so a slow-drip server cannot park the
+    // worker forever.
+    private const val MAX_BODY_BYTES = 256 * 1024
+    private const val BODY_DEADLINE_MS = 60_000L
+
     fun listPortfolios(baseUrl: String, cookieHeader: String): List<PortfolioRef> {
         val body = get("${base(baseUrl)}/api/portfolios", cookieHeader)
         val array = JSONArray(body)
@@ -47,11 +57,16 @@ object WidgetApi {
         baseUrl: String,
         cookieHeader: String,
         portfolioId: Int,
+        replaceTokenId: Int? = null,
     ): CreatedToken {
+        val body = JSONObject().put("portfolio_id", portfolioId)
+        if (replaceTokenId != null) {
+            body.put("replace_token_id", replaceTokenId)
+        }
         val json = post(
             "${base(baseUrl)}/api/widget/tokens",
             cookieHeader,
-            JSONObject().put("portfolio_id", portfolioId).toString(),
+            body.toString(),
         )
         return CreatedToken(
             json.getInt("id"),
@@ -74,11 +89,16 @@ object WidgetApi {
     fun createWatchlistToken(
         baseUrl: String,
         cookieHeader: String,
+        replaceTokenId: Int? = null,
     ): CreatedToken {
+        val body = JSONObject().put("scope", "watchlist")
+        if (replaceTokenId != null) {
+            body.put("replace_token_id", replaceTokenId)
+        }
         val json = post(
             "${base(baseUrl)}/api/widget/tokens",
             cookieHeader,
-            JSONObject().put("scope", "watchlist").toString(),
+            body.toString(),
         )
         return CreatedToken(
             json.getInt("id"),
@@ -121,6 +141,9 @@ object WidgetApi {
         val connection = URL(url).openConnection() as HttpURLConnection
         connection.connectTimeout = TIMEOUT_MS
         connection.readTimeout = TIMEOUT_MS
+        // Redirects are never followed: a 3xx is a server answer we report
+        // as ApiException, not a hop to chase with a credential attached.
+        connection.instanceFollowRedirects = false
         return connection
     }
 
@@ -130,11 +153,29 @@ object WidgetApi {
             when {
                 status == HttpURLConnection.HTTP_UNAUTHORIZED ->
                     throw UnauthorizedException()
+                status in 300..399 -> throw ApiException(status)
                 status !in 200..299 -> throw ApiException(status)
             }
-            return connection.inputStream.bufferedReader(Charsets.UTF_8).use {
-                it.readText()
+            val deadlineNanos = System.nanoTime() + BODY_DEADLINE_MS * 1_000_000L
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            connection.inputStream.use { input ->
+                while (true) {
+                    if (System.nanoTime() > deadlineNanos) {
+                        throw IOException("deadline exceeded")
+                    }
+                    val readNow = input.read(buffer)
+                    if (readNow == -1) break
+                    if (out.size() + readNow > MAX_BODY_BYTES) {
+                        throw ApiException(0)
+                    }
+                    out.write(buffer, 0, readNow)
+                    if (System.nanoTime() > deadlineNanos) {
+                        throw IOException("deadline exceeded")
+                    }
+                }
             }
+            return String(out.toByteArray(), Charsets.UTF_8)
         } finally {
             connection.disconnect()
         }

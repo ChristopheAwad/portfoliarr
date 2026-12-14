@@ -51,17 +51,10 @@ class SettingsActivity : AppCompatActivity() {
         saveButton.setOnClickListener {
             val url = urlInput.text.toString().trim()
 
-            if (url.isBlank()) {
-                Toast.makeText(this, "Please enter a URL", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            val lower = url.lowercase()
-            if (lower.startsWith("javascript:")) {
-                Toast.makeText(this, "That URL is not allowed", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
-                Toast.makeText(this, "Start with http://", Toast.LENGTH_SHORT).show()
+            if (!ServerUrl.isAllowedServerUrl(url)) {
+                Toast.makeText(
+                    this, R.string.server_url_invalid_private_http, Toast.LENGTH_SHORT
+                ).show()
                 return@setOnClickListener
             }
 

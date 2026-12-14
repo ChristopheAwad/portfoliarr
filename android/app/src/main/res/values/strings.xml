@@ -77,6 +77,8 @@
     <string name="widget_config_no_session">Open Portfoliarr and sign in first, then try again.</string>
     <string name="widget_config_error">Could not reach the server.</string>
     <string name="widget_config_open_app">Open Portfoliarr</string>
+    <string name="widget_token_limit_reached">Widget limit reached. Revoke a widget in Preferences, then try again.</string>
+    <string name="server_url_invalid_private_http">Use an https address, or an http address on your own network.</string>
 
     <!-- #59 watchlist widget. Same scoped-token model as #51, but the list is
          the signed-in person's watchlist: price and day change per symbol. -->

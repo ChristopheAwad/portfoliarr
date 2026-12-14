@@ -27,6 +27,7 @@ object WidgetSummary {
         val totalGain: Double,
         val totalGainPct: Double?,
         val currency: String,
+        val portfolioName: String? = null,
     )
 
     private val REQUIRED_KEYS = listOf(
@@ -77,6 +78,8 @@ object WidgetSummary {
             totalGain = totalGain,
             totalGainPct = totalGainPct,
             currency = currency,
+            portfolioName = (json.value("portfolio_name") as? String)
+                ?.takeIf { it.isNotBlank() },
         )
     }
 
