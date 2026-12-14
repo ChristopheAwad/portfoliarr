@@ -53,7 +53,7 @@ class SettingsActivity : AppCompatActivity() {
 
             if (url.isEmpty()) {
                 Toast.makeText(
-                    this, "Enter your server address first.", Toast.LENGTH_SHORT
+                    this, R.string.server_url_empty, Toast.LENGTH_SHORT
                 ).show()
                 return@setOnClickListener
             }
