@@ -795,7 +795,7 @@ duplicate-warning, and commit pipeline. Preview and commit accept
 placeholder/hint copy and stale-preview guards across format changes.
 
 **Effort:** 1 day
-**Files:** `app.py`, `market_data.py`, `templates/ledger.html`, `static/js/ledger.js`, `static/style.css`, `tests/test_import_ws.py`, `tests/test_import.py`, `tests/test_import_duplicates.py`, `tests/test_market_data.py`, `tests/test_telemetry.py`, `tests/test_helpers.py`, `tests/test_ledger_page.py`
+**Files:** `app.py`, `market_data.py`, `templates/ledger.html`, `static/js/ledger.js`, `static/style.css`, `tests/test_import_ws.py`, `tests/test_market_data.py`, `tests/test_telemetry.py`, `tests/test_helpers.py`
 **Depends on:** #31 (shipped)
 **Status:** in progress
 

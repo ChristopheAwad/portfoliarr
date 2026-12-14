@@ -13,6 +13,7 @@
 #     stale-preview guards, and format-change resets.
 
 from pathlib import Path
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -155,7 +156,19 @@ def test_parse_ws_preserves_extra_separator_and_colon_in_fund_name():
 def test_parse_ws_rejects_bad_structure(text):
     (row,) = app_module.parse_import_text(text, "ws")
     assert row["error"] is not None
-    assert row["ticker"] is None or row["ticker"] == "CAGE"
+    assert row["ticker"] is None
+
+
+def test_parse_ws_long_malformed_line_stays_fast():
+    text = (
+        "CAGE - Issuer - Fund"
+        + ": Bought 1 shares at $10 per share (executed at " * 20000
+    )
+    started = time.perf_counter()
+    rows = app_module.parse_import_text(text, "ws")
+    assert time.perf_counter() - started < 2.0
+    assert len(rows) == 1
+    assert rows[0]["error"] is not None
 
 
 def test_parse_ws_rejects_sold_with_clear_error():
@@ -202,6 +215,16 @@ def test_parse_ws_rejects_non_positive_numbers(value):
             ws_line("CAGE", **kwargs), "ws")
         assert row["error"] is not None
         assert column in row["error"]
+
+
+def test_parse_ws_rejects_overflow_to_infinity():
+    for column in ("qty", "price"):
+        kwargs = {"qty": "9" * 400} if column == "qty" else {
+            "price": "9" * 400}
+        (row,) = app_module.parse_import_text(
+            ws_line("CAGE", **kwargs), "ws")
+        assert row["error"] is not None
+        assert "finite" in row["error"]
 
 
 def test_parse_ws_accepts_leap_day():
@@ -415,7 +438,7 @@ def test_repeated_failing_pair_resolves_once_per_request(
 
 
 def test_unexpected_resolver_error_uses_fixed_message(
-        client, fake_resolver):
+        client, fake_resolver, caplog):
     fake_resolver["results"][("CAGE", FUND)] = RuntimeError(
         "secret upstream detail")
     res = client.post("/api/transactions/import/preview",
@@ -426,6 +449,8 @@ def test_unexpected_resolver_error_uses_fixed_message(
     error = body["rows"][0]["error"]
     assert "CAGE" in error
     assert "secret" not in error
+    assert "event=ws_ticker_resolution_failed" in caplog.text
+    assert "secret" not in caplog.text
 
 
 # ── Ledger UI wiring ──────────────────────────────────────────────────

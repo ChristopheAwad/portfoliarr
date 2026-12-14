@@ -1238,6 +1238,12 @@ def test_resolve_ws_ticker_queries_ticker_with_limit_ten(fake_yf):
     assert ("search", "CAGE", 10) in fake_yf.calls
 
 
+def test_resolve_ws_ticker_rejects_empty_source_without_search(fake_yf):
+    with pytest.raises(ValueError):
+        market_data.resolve_ws_ticker("   ", "Fund")
+    assert not any(call[0] == "search" for call in fake_yf.calls)
+
+
 def test_resolve_ws_ticker_propagates_search_failure(monkeypatch):
     class ExplodingSearch:
         def __init__(self, query, max_results=8):

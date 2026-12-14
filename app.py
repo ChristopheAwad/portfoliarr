@@ -5094,9 +5094,9 @@ def remove_ticker_transactions(symbol):
 # ---------------------------------------------------------------------------
 
 IMPORT_FORMATS = ("tsv", "ws")
-_WS_LINE_RE = re.compile(
-    r"^(?P<head>.+): (?P<action>\S+) (?P<qty>[^ ]+) shares at "
-    r"\$(?P<price>[^ ]+) per share \(executed at (?P<date>[^)]+)\)$"
+_WS_TAIL_RE = re.compile(
+    r"^(?P<action>\S+) (?P<qty>\S+) shares at "
+    r"\$(?P<price>\S+) per share \(executed at (?P<date>[^)]+)\)$"
 )
 _WS_NUMBER_RE = re.compile(r"^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$")
 _WS_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -5228,12 +5228,16 @@ def _parse_ws_import_rows(text):
         row = _new_import_row(line_no, line)
         rows.append(row)
 
-        match = _WS_LINE_RE.fullmatch(line)
+        # Split at the LAST ": " before matching the fixed sentence tail.
+        # A greedy regex head followed by a free-form date is quadratic on
+        # long malformed lines; rpartition is linear and still preserves
+        # colons inside the issuer/fund name.
+        head, sep, tail = line.rpartition(": ")
+        match = _WS_TAIL_RE.fullmatch(tail) if sep else None
         if not match:
             row["error"] = _WS_FORMAT_ERROR
             continue
 
-        head = match.group("head")
         parts = head.split(" - ", 2)
         if len(parts) != 3:
             row["error"] = _WS_FORMAT_ERROR
@@ -5349,8 +5353,15 @@ def _resolve_ws_rows(rows):
             try:
                 memo[key] = (resolve_ws_ticker(source, fund_name), None)
             except ValueError as exc:
-                memo[key] = (None, str(exc))
-            except Exception:
+                memo[key] = (None, str(exc) or (
+                    f"could not resolve WS ticker {source} to a unique "
+                    "Yahoo listing"))
+            except Exception as exc:
+                app.logger.warning(
+                    "event=ws_ticker_resolution_failed request_id=%s "
+                    "line=%s error_type=%s",
+                    _request_id(), row["line"], type(exc).__name__,
+                )
                 memo[key] = (
                     None,
                     f"could not resolve WS ticker {source} to a unique "

@@ -1724,6 +1724,8 @@ def resolve_ws_ticker(source_ticker, fund_name):
     """Search Yahoo for the WS bare ticker and return its unique listing."""
     source = source_ticker.strip().upper() if isinstance(
         source_ticker, str) else ""
+    if not source:
+        raise ValueError("WS ticker is required")
     hits = _search_raw(source, max_results=10)
     return select_ws_listing(source, fund_name, hits)
 
