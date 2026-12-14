@@ -58,7 +58,7 @@ object WatchlistWidgetRenderer {
                 context, views, context.getString(R.string.widget_no_token))
             WidgetStatus.NO_DATA -> showMessage(context, views, "—")
             WidgetStatus.READY -> try {
-                showData(context, views, widgetSnapshot, payloadJson!!)
+                showData(context, views, widgetSnapshot, appWidgetId, payloadJson!!)
             } catch (e: Exception) {
                 // A cached payload that cannot be parsed is treated like a
                 // failed refresh: tell the truth, never crash the launcher.
