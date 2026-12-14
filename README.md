@@ -133,6 +133,8 @@ On the first app open after you sign in, Portfoliarr offers to unlock with your 
 
 The app updates itself from GitHub Releases. The first APK signed with the new production key needs a one-time uninstall and reinstall. See the [Android release instructions](android/README.md#first-release-with-the-private-key). Later updates can install in place and still need Android's final Install tap. Shipping requires a version bump and a manual publish from `main`.
 
+Home-screen widgets show your portfolio total or your watchlist on the phone home screen. First set the server URL in the app and sign in. Then add a widget from your launcher and connect it in the app. Widgets refresh about every 30 minutes, and you can tap the refresh button to refresh at once. You can revoke a widget in Preferences on the server. If you change your password, all widgets disconnect. A watchlist with more than 200 symbols shows the first 200 symbols. A new server address must use https, or http on a private LAN. A server address that is already saved keeps working.
+
 ## Scope
 
 Multi-user, with sign-in required: each person owns their own portfolios, transactions, and watchlist. Not included by design: dividends, cash-balance tracking, currencies beyond USD/CAD, and news/AI/social features.

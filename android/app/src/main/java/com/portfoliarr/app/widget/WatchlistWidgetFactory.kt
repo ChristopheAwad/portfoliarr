@@ -20,6 +20,11 @@ import com.portfoliarr.app.R
  * every dataset change: binder threads calling getViewAt/getCount copy the
  * reference once and paint from that immutable snapshot, so a refresh can
  * never tear a row set in half.
+ *
+ * Every row (and the truncation footer) also sets a contentDescription on
+ * its root built from the exact texts painted, so a screen reader hears
+ * "symbol, price, up +x%" — or "price unavailable" — instead of three
+ * separate truncated fragments.
  */
 class WatchlistWidgetFactory(
     private val context: Context,
@@ -59,10 +64,10 @@ class WatchlistWidgetFactory(
         val current = parsed ?: return views
 
         if (position == current.rows.size && current.truncatedCount > 0) {
-            views.setTextViewText(
-                R.id.watchlist_item_symbol,
-                context.getString(
-                    R.string.widget_watchlist_more, current.truncatedCount))
+            val footerText = context.getString(
+                R.string.widget_watchlist_more, current.truncatedCount)
+            views.setTextViewText(R.id.watchlist_item_symbol, footerText)
+            views.setContentDescription(R.id.watchlist_item_root, footerText)
             views.setTextViewText(R.id.watchlist_item_price, "")
             views.setTextViewText(R.id.watchlist_item_change, "")
             views.setTextColor(
@@ -86,16 +91,27 @@ class WatchlistWidgetFactory(
             views.setTextColor(
                 R.id.watchlist_item_change,
                 ContextCompat.getColor(context, R.color.widget_up))
+            views.setContentDescription(
+                R.id.watchlist_item_root,
+                context.getString(
+                    R.string.widget_a11y_row_unavailable, row.symbol))
             return views
         }
 
-        views.setTextViewText(
-            R.id.watchlist_item_price,
-            WatchlistFormat.priceText(row.price, row.currency))
-        views.setTextViewText(
-            R.id.watchlist_item_change,
-            WatchlistFormat.changePercentText(row.changePct))
-        val up = row.change?.let { WatchlistFormat.isUp(it) } ?: true
+        val priceText = WatchlistFormat.priceText(row.price, row.currency)
+        val pctText = WatchlistFormat.changePercentText(row.changePct)
+        views.setTextViewText(R.id.watchlist_item_price, priceText)
+        views.setTextViewText(R.id.watchlist_item_change, pctText)
+        val up = WatchlistFormat.isUp(row.change ?: 0.0)
+        views.setContentDescription(
+            R.id.watchlist_item_root,
+            context.getString(
+                R.string.widget_a11y_row,
+                row.symbol,
+                priceText,
+                if (up) context.getString(R.string.widget_a11y_up)
+                else context.getString(R.string.widget_a11y_down),
+                pctText))
         views.setTextColor(
             R.id.watchlist_item_change,
             ContextCompat.getColor(

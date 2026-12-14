@@ -25,6 +25,7 @@
 # check that it is absent.
 
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +49,43 @@ def code(path):
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
     text = re.sub(r"^\s*//.*$", "", text, flags=re.MULTILINE)
     return text
+
+
+def _xml_root(path):
+    return ET.parse(ROOT / path).getroot()
+
+
+def _attr(element, local_name):
+    for key, value in element.attrib.items():
+        if key.rsplit("}", 1)[-1] == local_name:
+            return value
+    return None
+
+
+def _find_by_id(root, view_id):
+    for element in root.iter():
+        value = _attr(element, "id")
+        if value is not None and value.rsplit("/", 1)[-1] == view_id:
+            return element
+    return None
+
+
+def _assert_tap_target(root, view_id, layout_name, description=None):
+    button = _find_by_id(root, view_id)
+    assert button is not None, f"{layout_name} lacks {view_id}"
+    assert _attr(button, "layout_width") == "48dp", \
+        f"{layout_name}: {view_id} must be a 48dp tap target (layout_width)"
+    assert _attr(button, "layout_height") in ("48dp", "match_parent"), \
+        f"{layout_name}: {view_id} must be at least 48dp tall " \
+        "(48dp, or the full widget height)"
+    descriptions = [_attr(element, "contentDescription")
+                    for element in button.iter()]
+    if description is not None:
+        assert description in descriptions, \
+            f"{layout_name}: {view_id} must carry contentDescription {description}"
+    else:
+        assert any(descriptions), \
+            f"{layout_name}: {view_id} must carry a contentDescription"
 
 
 # ── Gradle: exact WorkManager pin, no other library ──────────────────────
@@ -78,6 +116,9 @@ def test_widget_info_has_both_sizes():
         'android:updatePeriodMillis="0"',
         'android:configure="com.portfoliarr.app.widget.WidgetConfigActivity"',
         'android:initialLayout="@layout/widget_small"',
+        'android:previewLayout="@layout/widget_preview_portfolio"',
+        'xmlns:tools="http://schemas.android.com/tools"',
+        'tools:targetApi="s"',
     ):
         assert attr in xml, f"widget_info.xml is missing {attr}"
 
@@ -104,19 +145,152 @@ def test_manifest_declares_provider_and_config():
     assert 'android:exported="true"' in config_block
 
 
+def test_manifest_config_activities_keep_rotation_state():
+    manifest = source(MANIFEST)
+    for activity in ("WidgetConfigActivity", "WatchlistWidgetConfigActivity"):
+        block = manifest[manifest.index(activity):]
+        block = block[:block.index("</activity>")]
+        match = re.search(r'android:configChanges="([^"]+)"', block)
+        assert match, f"{activity} must declare android:configChanges"
+        handled = set(match.group(1).split("|"))
+        assert {"orientation", "screenSize"} <= handled, \
+            f"{activity} must keep rotation state (orientation|screenSize)"
+
+
 # ── Layouts: the ids each size owns ──────────────────────────────────────
 
 def test_layouts_have_required_ids():
-    small = source(f"{RES}/layout/widget_small.xml")
-    for view_id in ("widget_root", "widget_value", "widget_asof", "widget_day"):
-        assert f'@+id/{view_id}' in small, f"widget_small.xml lacks {view_id}"
-    assert "widget_total" not in small, \
-        "the small 2x1 layout has no room for the total-return column"
+    common = ("widget_root", "widget_value", "widget_message", "widget_day",
+              "widget_asof", "widget_refresh", "widget_refresh_button")
+    buckets = {
+        "widget_small.xml": (common, ("widget_name", "widget_total")),
+        "widget_medium.xml": (common + ("widget_total",), ("widget_name",)),
+        "widget_wide.xml": (common + ("widget_name", "widget_total"), ()),
+    }
+    for filename, (required, forbidden) in buckets.items():
+        root = _xml_root(f"{RES}/layout/{filename}")
+        for view_id in required:
+            assert _find_by_id(root, view_id) is not None, \
+                f"{filename} lacks {view_id}"
+        for view_id in forbidden:
+            assert _find_by_id(root, view_id) is None, \
+                f"{filename} must not carry {view_id}: its size bucket has " \
+                "no room for it (the renderer paints bucket ids only there)"
+        message = _find_by_id(root, "widget_message")
+        assert _attr(message, "maxLines") == "2", \
+            f"{filename}: widget_message must wrap to at most 2 lines"
+        assert _attr(message, "singleLine") is None, \
+            f"{filename}: widget_message must not be singleLine"
+        _assert_tap_target(root, "widget_refresh_button", filename,
+                           "@string/widget_refresh")
 
-    wide = source(f"{RES}/layout/widget_wide.xml")
-    for view_id in ("widget_root", "widget_name", "widget_asof",
-                    "widget_value", "widget_day", "widget_total"):
-        assert f'@+id/{view_id}' in wide, f"widget_wide.xml lacks {view_id}"
+
+# ── Config layouts: scrollable, announced, 48dp actions ──────────────────
+
+def _assert_config_layout(filename, status_id, progress_id,
+                          label_id=None, label_target=None):
+    root = _xml_root(f"{RES}/layout/{filename}")
+    assert root.tag.rsplit("}", 1)[-1] == "ScrollView", \
+        f"{filename}: the config screen must scroll on small/rotated phones"
+    status = _find_by_id(root, status_id)
+    assert status is not None, f"{filename} lacks {status_id}"
+    assert _attr(status, "accessibilityLiveRegion") == "polite", \
+        f"{filename}: {status_id} must announce changes politely"
+    assert _find_by_id(root, progress_id) is not None, \
+        f"{filename} lacks {progress_id}"
+    if label_id is not None:
+        label = _find_by_id(root, label_id)
+        assert label is not None, f"{filename} lacks {label_id}"
+        label_for = _attr(label, "labelFor") or ""
+        assert label_for.rsplit("/", 1)[-1] == label_target, \
+            f"{filename}: {label_id} must be labelled for {label_target}"
+    actions = {"@string/widget_action_connect",
+               "@string/widget_action_retry",
+               "@string/widget_action_open_app"}
+    buttons = [el for el in root.iter()
+               if el.tag.rsplit("}", 1)[-1].endswith("Button")]
+    assert buttons, f"{filename} has no buttons"
+    seen = set()
+    for button in buttons:
+        assert _attr(button, "minHeight") == "48dp", \
+            f"{filename}: every config button must be at least 48dp tall"
+        text = _attr(button, "text")
+        assert text in actions, \
+            f"{filename}: config buttons must use the shared action strings"
+        seen.add(text)
+    assert seen == actions, \
+        f"{filename} must offer connect, retry, and open-app actions"
+
+
+def test_config_layouts_accessibility_and_scroll():
+    _assert_config_layout(
+        "activity_widget_config.xml", "config_status", "config_progress",
+        "config_portfolio_label", "config_portfolio")
+    _assert_config_layout(
+        "activity_widget_watchlist_config.xml", "watchlist_config_status",
+        "watchlist_config_progress")
+
+
+# ── Colors: text on the widget card must meet WCAG AA contrast ────────────
+
+def _color_map(path):
+    return dict(re.findall(
+        r'<color name="([^"]+)">\s*(#[0-9A-Fa-f]{6,8})\s*</color>',
+        source(path)))
+
+
+def _relative_luminance(hex_color):
+    digits = hex_color.lstrip("#")
+    if len(digits) == 8:  # AARRGGBB carries its alpha first
+        digits = digits[2:]
+    channels = [int(digits[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+              for c in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def _contrast(first, second):
+    low, high = sorted((_relative_luminance(first),
+                        _relative_luminance(second)))
+    return (high + 0.05) / (low + 0.05)
+
+
+def test_widget_colors_meet_contrast():
+    for folder in ("values", "values-night"):
+        colors = _color_map(f"{RES}/{folder}/colors.xml")
+        for name in ("widget_bg", "widget_stale", "widget_text_muted",
+                     "widget_border"):
+            assert name in colors, f"{folder}/colors.xml lacks {name}"
+        for name in ("widget_stale", "widget_text_muted"):
+            ratio = _contrast(colors[name], colors["widget_bg"])
+            assert ratio >= 4.5, \
+                f"{folder}: {name} on widget_bg is {ratio:.2f}:1, below 4.5:1"
+    background = _xml_root(f"{RES}/drawable/widget_background.xml")
+    stroke = next((el for el in background.iter()
+                   if el.tag.rsplit("}", 1)[-1] == "stroke"), None)
+    assert stroke is not None, "widget_background.xml needs a <stroke> border"
+    assert _attr(stroke, "width") == "1dp", \
+        "the widget border stroke must be 1dp"
+    assert _attr(stroke, "color") == "@color/widget_border", \
+        "the widget border stroke must use @color/widget_border"
+
+
+# ── Preview layouts: picker artwork, no collection views ─────────────────
+
+def test_preview_layouts_exist():
+    portfolio = source(f"{RES}/layout/widget_preview_portfolio.xml")
+    watchlist = source(f"{RES}/layout/widget_preview_watchlist.xml")
+    assert "12,345.60 CAD" in portfolio, \
+        "the picker preview must show the real value format"
+    assert "Day +50.00 (+1.02%)" in portfolio, \
+        "the picker preview must show the real day-change format"
+    assert "+1.42%" in watchlist, \
+        "watchlist preview rows must show the painted change-percent format"
+    assert "+4.20 (+1.42%)" not in watchlist, \
+        "watchlist preview must not claim a money change the factory never paints"
+    assert "<ListView" not in watchlist, \
+        "the watchlist picker preview must not use a ListView the launcher " \
+        "cannot bind outside a widget host"
 
 
 # ── Provider: scheduling and the refresh tap ─────────────────────────────
@@ -138,6 +312,25 @@ def test_provider_handles_refresh_action():
     assert "ExistingWorkPolicy.KEEP" in provider, \
         "immediate refresh must coalesce (KEEP), not cancel a running fetch"
     assert "ExistingWorkPolicy.REPLACE" not in provider
+
+
+def test_renderer_uses_widget_layout_buckets():
+    # Pragmatic source pins for the bucket-aware renderer: it picks a layout
+    # from the measured width, paints the stale age text, wires the 48dp
+    # refresh target, and labels it for accessibility. That the small and
+    # medium layouts lack widget_name / widget_total is pinned in
+    # test_layouts_have_required_ids, so a bucket cannot paint an id its
+    # layout does not carry.
+    renderer = code(f"{WIDGET}/WidgetRenderer.kt")
+    for token in ("WidgetLayout", "WidgetLayout.MEDIUM", "WidgetLayout.WIDE",
+                  "effectiveWidthDp", "ageText", "widget_asof_stale",
+                  "setContentDescription", "R.id.widget_name",
+                  "R.id.widget_total", "R.id.widget_message"):
+        assert token in renderer, f"WidgetRenderer.kt is missing {token}"
+    assert re.search(
+        r"setOnClickPendingIntent\(\s*R\.id\.widget_refresh_button",
+        renderer,
+    ), "the 48dp refresh button must carry the refresh click"
 
 
 # ── The read path: bearer only, never the session cookie ─────────────────
@@ -222,6 +415,21 @@ def test_widget_format_is_pure():
     fmt = code(f"{WIDGET}/WidgetFormat.kt")
     assert "android." not in fmt, "WidgetFormat must carry no android.* imports"
     assert "androidx." not in fmt, "WidgetFormat must carry no androidx.* imports"
+    enum = fmt[fmt.index("enum class WidgetLayout"):]
+    assert enum.index("SMALL") < enum.index("MEDIUM") < enum.index("WIDE"), \
+        "WidgetLayout must stay ordered SMALL, MEDIUM, WIDE"
+    assert re.search(r"MEDIUM_MIN_WIDTH_DP\s*=\s*260\b", fmt), \
+        "the medium layout starts where the total line fits (260dp)"
+    assert re.search(r"WIDE_MIN_WIDTH_DP\s*=\s*320\b", fmt), \
+        "the wide layout starts where the name line fits (320dp)"
+    for pattern in (r"fun layoutForWidth\s*\(", r"fun isMedium\s*\(",
+                    r"fun isWide\s*\(", r"fun effectiveWidthDp\s*\(",
+                    r"fun formatAsOf\s*\(", r"fun ageText\s*\("):
+        assert re.search(pattern, fmt), f"WidgetFormat must define {pattern}"
+    assert re.search(r">=\s*WIDE_MIN_WIDTH_DP", fmt), \
+        "isWide must switch at the wide minimum width"
+    assert "TimeZone" in fmt, \
+        "formatAsOf and ageText must take an explicit time zone"
 
 
 def test_jvm_widget_suite_exists():
@@ -229,7 +437,9 @@ def test_jvm_widget_suite_exists():
     suite = source(suite_path)
     assert "package com.portfoliarr.app" in suite
     assert "android." not in code(suite_path), "the suite must run on a plain JVM"
-    for name in ("isWide", "formatMoney", "formatSignedMoney", "changeText",
+    for name in ("isWide", "isMedium", "layoutForWidth", "WidgetLayout",
+                 "effectiveWidthDp", "formatAsOf", "ageText",
+                 "formatMoney", "formatSignedMoney", "changeText",
                  "isUp", "status"):
         assert name in suite, f"the JVM suite must cover {name}"
 
@@ -413,3 +623,55 @@ def test_new_widget_strings_exist_and_are_ascii():
         for line in strings.splitlines():
             if f'name="{name}"' in line:
                 line.encode("ascii")  # raises on non-ASCII
+
+
+# ── Strings: the frozen a11y/action set; the old config names are gone ────
+
+def test_frozen_widget_strings_exist_and_are_ascii():
+    strings = source(f"{RES}/values/strings.xml")
+    assert re.search(r'<string name="widget_today">Day</string>', strings), \
+        'widget_today must read "Day" in the age/day line'
+    for name in (
+        "widget_asof_stale",
+        "widget_a11y_portfolio",
+        "widget_a11y_watchlist",
+        "widget_a11y_watchlist_one",
+        "widget_a11y_unavailable",
+        "widget_unknown_time",
+        "widget_a11y_row",
+        "widget_a11y_row_unavailable",
+        "widget_a11y_up",
+        "widget_a11y_down",
+        "widget_a11y_day_vs_prev",
+        "widget_connecting",
+        "widget_config_pick_label",
+        "widget_config_empty",
+        "widget_config_portfolio_selected",
+        "widget_action_connect",
+        "widget_action_retry",
+        "widget_action_open_app",
+    ):
+        assert f'name="{name}"' in strings, f"strings.xml is missing {name}"
+    for line in strings.splitlines():
+        if 'name="widget_' in line:
+            line.encode("ascii")  # raises on non-ASCII widget text
+
+
+def test_removed_widget_string_names_are_absent():
+    strings = source(f"{RES}/values/strings.xml")
+    layouts = {path.name: path.read_text()
+               for path in (ROOT / RES / "layout").glob("*.xml")}
+    for name in (
+        "widget_config_connect",
+        "widget_config_retry",
+        "widget_config_open_app",
+        "widget_watchlist_config_connect",
+        "widget_watchlist_config_retry",
+        "widget_watchlist_config_open_app",
+        "widget_watchlist_config_loading",
+    ):
+        assert f'name="{name}"' not in strings, \
+            f"strings.xml must not define the removed {name}"
+        for filename, text in layouts.items():
+            assert name not in text, \
+                f"{filename} must not reference the removed {name}"

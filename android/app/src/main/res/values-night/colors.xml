@@ -7,5 +7,6 @@
     <color name="widget_text_muted">#9CA3AF</color>
     <color name="widget_up">#34D399</color>
     <color name="widget_down">#F87171</color>
-    <color name="widget_stale">#6B7280</color>
+    <color name="widget_stale">#FBBF24</color>
+    <color name="widget_border">#3F3F5F</color>
 </resources>

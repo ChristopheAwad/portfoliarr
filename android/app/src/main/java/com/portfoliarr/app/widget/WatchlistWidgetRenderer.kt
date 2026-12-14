@@ -22,7 +22,9 @@ import com.portfoliarr.app.StartGate
  *
  * Every state degrades honestly: "no server", "tap to connect", and a
  * "couldn't refresh" message. A failed refresh keeps the last good list and
- * tints the timestamp as stale.
+ * tints the timestamp as stale. The root carries a combined
+ * contentDescription (symbol count + freshness, or the message text) so
+ * accessibility services can announce the widget without walking the list.
  */
 object WatchlistWidgetRenderer {
 
@@ -69,8 +71,11 @@ object WatchlistWidgetRenderer {
         views.setInt(
             R.id.widget_watchlist_refresh, "setColorFilter",
             ContextCompat.getColor(context, R.color.widget_text_muted))
+        // The icon alone is too small to tap reliably, so the click target
+        // is its 48dp-wide container; the tint stays on the icon.
         views.setOnClickPendingIntent(
-            R.id.widget_watchlist_refresh, refreshPending(context, appWidgetId))
+            R.id.widget_watchlist_refresh_button,
+            refreshPending(context, appWidgetId))
         views.setOnClickPendingIntent(
             R.id.widget_watchlist_root,
             if (status == WidgetStatus.NO_TOKEN)
@@ -92,6 +97,24 @@ object WatchlistWidgetRenderer {
         views.setViewVisibility(R.id.widget_watchlist_empty, View.VISIBLE)
         views.setViewVisibility(R.id.widget_watchlist_list, View.GONE)
         views.setViewVisibility(R.id.widget_watchlist_asof, View.GONE)
+        views.setContentDescription(R.id.widget_watchlist_root, message)
+    }
+
+    /**
+     * Freshness label: a failed attempt reads "stale …", otherwise
+     * "as of …", over the humanised [WidgetFormat.ageText].
+     */
+    private fun freshnessText(
+        context: Context,
+        widgetSnapshot: WidgetStore.WidgetSnapshot,
+    ): String {
+        val age = WidgetFormat.ageText(
+            widgetSnapshot.fetchedAt, System.currentTimeMillis())
+            .ifEmpty { context.getString(R.string.widget_unknown_time) }
+        return context.getString(
+            if (widgetSnapshot.attemptFailed) R.string.widget_asof_stale
+            else R.string.widget_asof,
+            age)
     }
 
     private fun showData(
@@ -122,12 +145,9 @@ object WatchlistWidgetRenderer {
             "portfoliarr://watchlist-widget/$appWidgetId")
         views.setRemoteAdapter(R.id.widget_watchlist_list, adapterIntent)
 
+        val freshness = freshnessText(context, widgetSnapshot)
         views.setViewVisibility(R.id.widget_watchlist_asof, View.VISIBLE)
-        views.setTextViewText(
-            R.id.widget_watchlist_asof,
-            context.getString(
-                R.string.widget_asof,
-                WidgetFormat.formatAsOf(widgetSnapshot.fetchedAt)))
+        views.setTextViewText(R.id.widget_watchlist_asof, freshness)
         // A failed refresh keeps the last good list and tints the timestamp
         // instead of blanking data the user already saw.
         views.setTextColor(
@@ -136,6 +156,14 @@ object WatchlistWidgetRenderer {
                 context,
                 if (widgetSnapshot.attemptFailed) R.color.widget_stale
                 else R.color.widget_text_muted))
+        views.setContentDescription(
+            R.id.widget_watchlist_root,
+            if (payload.rows.size == 1) {
+                context.getString(R.string.widget_a11y_watchlist_one, freshness)
+            } else {
+                context.getString(
+                    R.string.widget_a11y_watchlist, payload.rows.size, freshness)
+            })
     }
 
     private fun refreshPending(context: Context, appWidgetId: Int): PendingIntent {

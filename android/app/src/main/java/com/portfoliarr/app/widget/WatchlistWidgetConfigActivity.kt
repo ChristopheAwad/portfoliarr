@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import android.widget.Button
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.portfoliarr.app.CookieHeader
@@ -28,6 +29,13 @@ import java.io.IOException
  * public home screen by design. The activity returns RESULT_CANCELED the
  * moment it starts (so backing out cancels the widget placement), then
  * RESULT_OK with the launcher's appWidgetId once a token is stored.
+ *
+ * While a token mint is in flight the screen is "busy": a progress bar
+ * spins and the actions are disabled rather than looking tappable-but-dead.
+ * When the screen is blocked (no server / no session) the Open-App button
+ * no longer finishes this screen: it suspends onto the main app without
+ * cancelling the placement, and returning re-runs the gate — the user may
+ * just have set the server or signed in.
  */
 class WatchlistWidgetConfigActivity : AppCompatActivity() {
 
@@ -35,7 +43,20 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
     private var serverUrl: String? = null
     private var cookieHeader: String? = null
 
+    // Survives process death (rotation is handled by the manifest's
+    // configChanges, so an in-flight mint is simply re-derived by the
+    // initial path on recreation rather than preserved).
+    private var busy = false
+    private var blocked = false
+    private var blockedMessageRes = R.string.widget_config_no_session
+
+    // Set only by the Open-App button: the first onResume (right after
+    // onCreate) is a no-op, a later one after a trip into the app while
+    // blocked re-runs the init path.
+    private var resumedOnce = false
+
     private lateinit var status: TextView
+    private lateinit var progress: ProgressBar
     private lateinit var connect: Button
     private lateinit var retry: Button
     private lateinit var openApp: Button
@@ -54,6 +75,7 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
 
         setContentView(R.layout.activity_widget_watchlist_config)
         status = findViewById(R.id.watchlist_config_status)
+        progress = findViewById(R.id.watchlist_config_progress)
         connect = findViewById(R.id.watchlist_config_connect)
         retry = findViewById(R.id.watchlist_config_retry)
         openApp = findViewById(R.id.watchlist_config_open_app)
@@ -61,15 +83,57 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
         connect.setOnClickListener { connectWidget() }
         retry.setOnClickListener { connectWidget() }
         openApp.setOnClickListener {
+            // Suspend onto the app instead of finishing: backing out here
+            // would cancel the widget placement the user is trying to fix.
+            resumedOnce = true
             startActivity(Intent(this, MainActivity::class.java))
-            finish()
         }
 
+        savedInstanceState?.let { saved ->
+            busy = saved.getBoolean(KEY_BUSY, false)
+            blocked = saved.getBoolean(KEY_BLOCKED, false)
+            blockedMessageRes = saved.getInt(
+                KEY_BLOCKED_MESSAGE, R.string.widget_config_no_session)
+        }
+
+        if (initialize()) {
+            showReady()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // First resume (fresh create) is a no-op. After a trip into the
+        // app via Open Portfoliarr, re-read the server/session the user may
+        // just have fixed: success returns to the explainer + connect
+        // state, failure shows the blocked state.
+        if (resumedOnce) {
+            resumedOnce = false
+            if (initialize()) {
+                showReady()
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_BUSY, busy)
+        outState.putBoolean(KEY_BLOCKED, blocked)
+        outState.putInt(KEY_BLOCKED_MESSAGE, blockedMessageRes)
+    }
+
+    /**
+     * The gate: re-read the saved server URL and session and validate them
+     * against each other before either is spent. On success the blocked
+     * state is cleared and true is returned; on failure [showBlocked]
+     * paints the reason and false is returned.
+     */
+    private fun initialize(): Boolean {
         serverUrl = getSharedPreferences("portfoliarr", MODE_PRIVATE)
             .getString("server_url", null)
         if (serverUrl.isNullOrBlank() || !MainActivity.isAllowedUrl(serverUrl!!)) {
             showBlocked(R.string.widget_config_no_server)
-            return
+            return false
         }
 
         // The saved session only counts for the server it was saved
@@ -78,27 +142,62 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
         val secretStore = SecretStore(this)
         if (secretStore.secretOrigin() != StartGate.normalizeOrigin(serverUrl)) {
             showBlocked(R.string.widget_config_no_session)
-            return
+            return false
         }
         val sessionValue = secretStore.load()
         if (sessionValue.isNullOrBlank()) {
             showBlocked(R.string.widget_config_no_session)
-            return
+            return false
         }
         // The widget API needs a Cookie header, and the cookie's name is
         // the one constant the server and app already agree on.
         cookieHeader = "${CookieHeader.SESSION_COOKIE_NAME}=$sessionValue"
 
+        blocked = false
+        return true
+    }
+
+    /** The ready state: explainer text, connect offered, nothing spinning. */
+    private fun showReady() {
+        busy = false
+        progress.visibility = View.GONE
         status.setText(R.string.widget_watchlist_config_explainer)
         connect.visibility = View.VISIBLE
         connect.isEnabled = true
+        retry.visibility = View.GONE
+        openApp.visibility = View.GONE
     }
 
     private fun showBlocked(messageRes: Int) {
+        blocked = true
+        blockedMessageRes = messageRes
+        busy = false
+        progress.visibility = View.GONE
         status.setText(messageRes)
         connect.visibility = View.GONE
+        connect.isEnabled = false
         retry.visibility = View.GONE
+        retry.isEnabled = false
         openApp.visibility = View.VISIBLE
+        openApp.isEnabled = true
+    }
+
+    /**
+     * The one busy switch for the token mint: progress shown, the
+     * connecting text set, and both actions disabled so a tap cannot
+     * start a second mint. Button visibility is the caller's business:
+     * connect stays visible-but-disabled on a first attempt and stays
+     * hidden while a retry attempt runs; clearing busy re-enables them.
+     */
+    private fun setBusy(isBusy: Boolean, statusRes: Int? = null) {
+        busy = isBusy
+        progress.visibility = if (isBusy) View.VISIBLE else View.GONE
+        if (statusRes != null) {
+            status.setText(statusRes)
+        }
+        connect.isEnabled = !isBusy
+        retry.isEnabled = !isBusy
+        openApp.isEnabled = !isBusy
     }
 
     private fun connectWidget() {
@@ -109,9 +208,11 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
         // server's per-user token cap from rejecting a reconnect.
         val replaceId = WidgetStore(this).tokenId(appWidgetId).takeIf { it > 0 }
 
-        connect.isEnabled = false
+        // Mint in flight: retry hides (it IS this attempt now), connect is
+        // disabled but keeps whatever visibility it had — visible on a
+        // first attempt, hidden while a retry runs.
         retry.visibility = View.GONE
-        status.setText(R.string.widget_watchlist_config_loading)
+        setBusy(true, R.string.widget_connecting)
         Thread {
             try {
                 val created = WidgetApi.createWatchlistToken(url, cookie, replaceId)
@@ -149,32 +250,45 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
             } catch (e: IOException) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        status.setText(R.string.widget_config_error)
-                        connect.isEnabled = true
-                        retry.visibility = View.VISIBLE
+                        showConnectFailed(R.string.widget_config_error)
                     }
                 }
             } catch (e: WidgetApi.ApiException) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         if (e.code == 409) {
-                            status.setText(R.string.widget_token_limit_reached)
+                            showConnectFailed(R.string.widget_token_limit_reached)
                         } else {
-                            status.setText(R.string.widget_config_error)
+                            showConnectFailed(R.string.widget_config_error)
                         }
-                        connect.isEnabled = true
-                        retry.visibility = View.VISIBLE
                     }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        status.setText(R.string.widget_config_error)
-                        connect.isEnabled = true
-                        retry.visibility = View.VISIBLE
+                        showConnectFailed(R.string.widget_config_error)
                     }
                 }
             }
         }.start()
+    }
+
+    /**
+     * Mint failure: progress stops, connect gives way to retry (both
+     * re-enabled by [setBusy]), and Open-App is offered because recovering
+     * from a token limit or a dead server starts in the app.
+     */
+    private fun showConnectFailed(messageRes: Int) {
+        setBusy(false)
+        status.setText(messageRes)
+        connect.visibility = View.GONE
+        retry.visibility = View.VISIBLE
+        openApp.visibility = View.VISIBLE
+    }
+
+    private companion object {
+        const val KEY_BUSY = "busy"
+        const val KEY_BLOCKED = "blocked"
+        const val KEY_BLOCKED_MESSAGE = "blockedMessage"
     }
 }

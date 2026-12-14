@@ -20,6 +20,7 @@
 #   * WorkManager drives refresh, exactly as #51.
 
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +44,25 @@ def code(path):
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
     text = re.sub(r"^\s*//.*$", "", text, flags=re.MULTILINE)
     return text
+
+
+def _xml_root(path):
+    return ET.parse(ROOT / path).getroot()
+
+
+def _attr(element, local_name):
+    for key, value in element.attrib.items():
+        if key.rsplit("}", 1)[-1] == local_name:
+            return value
+    return None
+
+
+def _find_by_id(root, view_id):
+    for element in root.iter():
+        value = _attr(element, "id")
+        if value is not None and value.rsplit("/", 1)[-1] == view_id:
+            return element
+    return None
 
 
 # ── Manifest: provider (private), service (private), config (exported) ───
@@ -74,6 +94,10 @@ def test_watchlist_config_activity_exported():
     block = manifest[manifest.index("WatchlistWidgetConfigActivity"):]
     block = block[:block.index("</activity>")]
     assert 'android:exported="true"' in block
+    match = re.search(r'android:configChanges="([^"]+)"', block)
+    assert match, "the watchlist config activity must declare configChanges"
+    assert {"orientation", "screenSize"} <= set(match.group(1).split("|")), \
+        "the watchlist config screen must keep its state on rotation"
 
 
 # ── Provider metadata ────────────────────────────────────────────────────
@@ -81,34 +105,80 @@ def test_watchlist_config_activity_exported():
 def test_watchlist_info_metadata():
     xml = source(f"{RES}/xml/widget_watchlist_info.xml")
     for attr in (
-        'android:minWidth=',
-        'android:minHeight=',
-        'android:targetCellWidth=',
-        'android:targetCellHeight=',
+        'android:minWidth="180dp"',
+        'android:minHeight="110dp"',
+        'android:minResizeWidth="180dp"',
+        'android:minResizeHeight="110dp"',
+        'android:targetCellWidth="3"',
+        'android:targetCellHeight="2"',
+        'android:resizeMode="horizontal|vertical"',
         'android:updatePeriodMillis="0"',
         'android:configure="com.portfoliarr.app.widget.WatchlistWidgetConfigActivity"',
         'android:initialLayout="@layout/widget_watchlist"',
+        'android:previewLayout="@layout/widget_preview_watchlist"',
+        'xmlns:tools="http://schemas.android.com/tools"',
+        'tools:targetApi="s"',
     ):
         assert attr in xml, f"widget_watchlist_info.xml is missing {attr}"
-    assert "vertical" in xml, "the watchlist widget must resize vertically"
 
 
 # ── Layouts ──────────────────────────────────────────────────────────────
 
 def test_watchlist_main_layout_ids():
-    layout = source(f"{RES}/layout/widget_watchlist.xml")
-    assert "<ListView" in layout
+    root = _xml_root(f"{RES}/layout/widget_watchlist.xml")
     for view_id in ("widget_watchlist_root", "widget_watchlist_title",
                     "widget_watchlist_asof", "widget_watchlist_refresh",
+                    "widget_watchlist_refresh_button",
                     "widget_watchlist_empty", "widget_watchlist_list"):
-        assert f"@+id/{view_id}" in layout, f"widget_watchlist.xml lacks {view_id}"
+        assert _find_by_id(root, view_id) is not None, \
+            f"widget_watchlist.xml lacks {view_id}"
+    button = _find_by_id(root, "widget_watchlist_refresh_button")
+    assert _attr(button, "layout_width") == "48dp", \
+        "widget_watchlist_refresh_button must be a 48dp tap target (layout_width)"
+    assert _attr(button, "layout_height") == "48dp", \
+        "widget_watchlist_refresh_button must be 48dp tall (the header row " \
+        "is wrap_content, so match_parent would collapse it)"
+    assert any(_attr(el, "contentDescription") for el in button.iter()), \
+        "widget_watchlist_refresh_button must carry a contentDescription"
+    empty = _find_by_id(root, "widget_watchlist_empty")
+    assert _attr(empty, "maxLines") == "2", \
+        "widget_watchlist_empty must wrap to at most 2 lines"
+    list_view = _find_by_id(root, "widget_watchlist_list")
+    assert list_view.tag.rsplit("}", 1)[-1] == "ListView"
+    assert _attr(list_view, "scrollbars") == "vertical", \
+        "the watchlist ListView must show vertical scrollbars"
+    assert _attr(list_view, "divider") == "@color/widget_border", \
+        "the watchlist ListView rows must divide with @color/widget_border"
 
 
 def test_watchlist_item_layout_ids():
-    item = source(f"{RES}/layout/widget_watchlist_item.xml")
-    for view_id in ("watchlist_item_symbol", "watchlist_item_price",
-                    "watchlist_item_change"):
-        assert f"@+id/{view_id}" in item, f"widget_watchlist_item.xml lacks {view_id}"
+    root = _xml_root(f"{RES}/layout/widget_watchlist_item.xml")
+    for view_id in ("watchlist_item_root", "watchlist_item_symbol",
+                    "watchlist_item_price", "watchlist_item_change"):
+        assert _find_by_id(root, view_id) is not None, \
+            f"widget_watchlist_item.xml lacks {view_id}"
+    row_root = _find_by_id(root, "watchlist_item_root")
+    assert _attr(row_root, "minHeight") == "40dp", \
+        "watchlist rows must be at least 40dp tall"
+    vertical_padding = (
+        _attr(row_root, "paddingVertical") == "6dp"
+        or (_attr(row_root, "paddingTop") == "6dp"
+            and _attr(row_root, "paddingBottom") == "6dp")
+    )
+    assert vertical_padding, \
+        "watchlist rows must carry 6dp of vertical padding"
+    price = _find_by_id(root, "watchlist_item_price")
+    assert _attr(price, "textColor") == "@color/widget_text", \
+        "the row price must use the main widget text color"
+
+
+def test_preview_layouts_exist():
+    source(f"{RES}/layout/widget_preview_portfolio.xml")
+    preview = source(f"{RES}/layout/widget_preview_watchlist.xml")
+    assert preview.strip(), "widget_preview_watchlist.xml is empty"
+    assert "<ListView" not in preview, \
+        "the watchlist picker preview must not use a ListView the launcher " \
+        "cannot bind outside a widget host"
 
 
 # ── Provider: scheduling, refresh tap, view-data notification ────────────
@@ -176,6 +246,18 @@ def test_factory_uses_the_payload_parser():
         "the over-cap remainder must surface as a footer, not vanish"
     assert "getLoadingView" in factory, \
         "the loading view must be overridden while rows are (re)built"
+    assert "watchlist_item_root" in factory, \
+        "the factory must label each row by its watchlist_item_root"
+    assert "widget_a11y_row" in factory, \
+        "each row must carry the widget_a11y_row content description"
+
+
+def test_watchlist_renderer_wires_refresh_button():
+    renderer = code(f"{WIDGET}/WatchlistWidgetRenderer.kt")
+    assert re.search(
+        r"setOnClickPendingIntent\(\s*R\.id\.widget_watchlist_refresh_button",
+        renderer,
+    ), "the 48dp watchlist refresh button must carry the refresh click"
 
 
 def test_factory_reads_only_cache():
@@ -265,3 +347,53 @@ def test_watchlist_strings_exist_and_are_ascii():
     for line in strings.splitlines():
         if 'name="widget_watchlist' in line:
             line.encode("ascii")
+
+
+def test_watchlist_a11y_and_action_strings_exist_and_are_ascii():
+    strings = source(f"{RES}/values/strings.xml")
+    assert re.search(r'<string name="widget_today">Day</string>', strings), \
+        'widget_today must read "Day" in the age/day line'
+    for name in (
+        "widget_asof_stale",
+        "widget_a11y_portfolio",
+        "widget_a11y_watchlist",
+        "widget_a11y_watchlist_one",
+        "widget_a11y_unavailable",
+        "widget_unknown_time",
+        "widget_a11y_row",
+        "widget_a11y_row_unavailable",
+        "widget_a11y_up",
+        "widget_a11y_down",
+        "widget_a11y_day_vs_prev",
+        "widget_connecting",
+        "widget_config_pick_label",
+        "widget_config_empty",
+        "widget_config_portfolio_selected",
+        "widget_action_connect",
+        "widget_action_retry",
+        "widget_action_open_app",
+    ):
+        assert f'name="{name}"' in strings, f"strings.xml is missing {name}"
+    for line in strings.splitlines():
+        if 'name="widget_' in line:
+            line.encode("ascii")  # raises on non-ASCII widget text
+
+
+def test_removed_watchlist_string_names_are_absent():
+    strings = source(f"{RES}/values/strings.xml")
+    layouts = {path.name: path.read_text()
+               for path in (ROOT / RES / "layout").glob("*.xml")}
+    for name in (
+        "widget_config_connect",
+        "widget_config_retry",
+        "widget_config_open_app",
+        "widget_watchlist_config_connect",
+        "widget_watchlist_config_retry",
+        "widget_watchlist_config_open_app",
+        "widget_watchlist_config_loading",
+    ):
+        assert f'name="{name}"' not in strings, \
+            f"strings.xml must not define the removed {name}"
+        for filename, text in layouts.items():
+            assert name not in text, \
+                f"{filename} must not reference the removed {name}"

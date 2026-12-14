@@ -21,6 +21,20 @@ The app opens to a **Settings** screen. Enter your server URL (e.g. `http://192.
 
 To change the URL later, clear the app's storage in Android settings and enter it again. The action bar is hidden, so there is no reachable settings gear.
 
+## Home-screen widgets
+
+The app has home-screen widgets for your portfolio total and for your watchlist. First set the server URL in the app and sign in. Then add a widget from your launcher's widget picker. The connect screen opens when you add it; if you cancel, tap the widget to connect it later.
+
+Widgets refresh about every 30 minutes. You can also tap the refresh button on a widget to refresh at once.
+
+Each widget uses its own token. The token can only read data. It cannot change data, and it is scoped to one widget: a portfolio widget can only read portfolio totals, and a watchlist widget can only read your watched tickers and their prices. The token never expires, but you can revoke it in Preferences on the server. If you change your password, all widgets disconnect.
+
+A watchlist with more than 200 symbols shows the first 200 symbols.
+
+A new server address must use https, or http on a private LAN. A server address that is already saved keeps working.
+
+Widget settings and tokens are excluded from Android backup. After you restore the app on a new phone, you must connect each widget again.
+
 ## Building an APK
 
 **Debug APK:**

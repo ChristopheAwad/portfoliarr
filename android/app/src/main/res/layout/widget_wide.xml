@@ -1,87 +1,128 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The 4x1 widget: value and day change on the first line, portfolio name,
-     fetch time, and total return on the second. Row two is the only home of
-     widget_total; the small layout must never reference it. -->
+<!-- The 4x1 widget: value and day change on the first row, portfolio name,
+     fetch time, and total return on the second. The refresh button is a
+     48dp tap target spanning the full height on the right; the icon inside
+     it carries no description because the button does. The renderer shows
+     widget_message in place of the numbers when there is nothing to paint.
+     RemoteViews supports a limited view set, so this is plain
+     LinearLayout + TextView. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/widget_background"
-    android:orientation="vertical"
-    android:padding="10dp">
+    android:orientation="horizontal"
+    android:paddingStart="8dp"
+    android:paddingEnd="8dp"
+    android:paddingTop="4dp"
+    android:paddingBottom="4dp">
 
     <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:orientation="vertical">
 
         <TextView
-            android:id="@+id/widget_value"
-            android:layout_width="0dp"
+            android:id="@+id/widget_message"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
             android:ellipsize="end"
-            android:singleLine="true"
+            android:includeFontPadding="false"
+            android:maxLines="2"
             android:textColor="@color/widget_text"
-            android:textSize="15sp"
-            android:textStyle="bold" />
+            android:textSize="12sp"
+            android:visibility="gone" />
 
-        <TextView
-            android:id="@+id/widget_day"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:ellipsize="end"
-            android:singleLine="true"
-            android:textColor="@color/widget_text_muted"
-            android:textSize="11sp" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/widget_value"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:includeFontPadding="false"
+                android:singleLine="true"
+                android:textColor="@color/widget_text"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/widget_day"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1.2"
+                android:ellipsize="end"
+                android:includeFontPadding="false"
+                android:singleLine="true"
+                android:textColor="@color/widget_text_muted"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/widget_name"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1.1"
+                android:ellipsize="end"
+                android:includeFontPadding="false"
+                android:singleLine="true"
+                android:textColor="@color/widget_text_muted"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/widget_asof"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1.2"
+                android:ellipsize="end"
+                android:includeFontPadding="false"
+                android:singleLine="true"
+                android:textColor="@color/widget_text_muted"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/widget_total"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:ellipsize="end"
+                android:includeFontPadding="false"
+                android:singleLine="true"
+                android:textColor="@color/widget_text_muted"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/widget_refresh_button"
+        android:layout_width="48dp"
+        android:layout_height="match_parent"
+        android:layout_marginStart="4dp"
+        android:clickable="true"
+        android:contentDescription="@string/widget_refresh"
+        android:focusable="true"
+        android:gravity="center">
 
         <ImageView
             android:id="@+id/widget_refresh"
-            android:layout_width="14dp"
-            android:layout_height="14dp"
-            android:layout_marginStart="6dp"
-            android:contentDescription="@string/widget_refresh"
+            android:layout_width="18dp"
+            android:layout_height="18dp"
+            android:contentDescription="@null"
             android:scaleType="fitCenter"
             android:src="@android:drawable/ic_popup_sync" />
-    </LinearLayout>
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
-
-        <TextView
-            android:id="@+id/widget_name"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:singleLine="true"
-            android:textColor="@color/widget_text_muted"
-            android:textSize="9sp" />
-
-        <TextView
-            android:id="@+id/widget_asof"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:ellipsize="end"
-            android:singleLine="true"
-            android:textColor="@color/widget_text_muted"
-            android:textSize="9sp" />
-
-        <TextView
-            android:id="@+id/widget_total"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:layout_weight="1"
-            android:ellipsize="end"
-            android:gravity="end"
-            android:singleLine="true"
-            android:textColor="@color/widget_text_muted"
-            android:textSize="11sp" />
-    </LinearLayout>
+    </FrameLayout>
 </LinearLayout>

@@ -1,12 +1,15 @@
 package com.portfoliarr.app
 
 import com.portfoliarr.app.widget.WidgetFormat
+import com.portfoliarr.app.widget.WidgetLayout
 import com.portfoliarr.app.widget.WidgetStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * JVM tests for the widget's pure presentation helpers. They run in CI
@@ -17,11 +20,38 @@ import java.util.Locale
 class WidgetFormatTest {
 
     @Test
-    fun wideLayoutStartsAtTheFourCellWidth() {
+    fun wideLayoutStartsWhereTheNameLineFits() {
         assertFalse(WidgetFormat.isWide(110))
-        assertFalse(WidgetFormat.isWide(179))
-        assertTrue(WidgetFormat.isWide(180))
-        assertTrue(WidgetFormat.isWide(250))
+        assertFalse(WidgetFormat.isWide(259))
+        assertFalse(WidgetFormat.isWide(260))
+        assertFalse(WidgetFormat.isWide(319))
+        assertTrue(WidgetFormat.isWide(320))
+        assertTrue(WidgetFormat.isWide(400))
+    }
+
+    @Test
+    fun layoutBucketsBreakAtTheMediumAndWideWidths() {
+        assertEquals(WidgetLayout.SMALL, WidgetFormat.layoutForWidth(110))
+        assertEquals(WidgetLayout.SMALL, WidgetFormat.layoutForWidth(259))
+        assertEquals(WidgetLayout.MEDIUM, WidgetFormat.layoutForWidth(260))
+        assertEquals(WidgetLayout.MEDIUM, WidgetFormat.layoutForWidth(319))
+        assertEquals(WidgetLayout.WIDE, WidgetFormat.layoutForWidth(320))
+        assertFalse(WidgetFormat.isMedium(259))
+        assertTrue(WidgetFormat.isMedium(260))
+        assertTrue(WidgetFormat.isMedium(319))
+        assertFalse(WidgetFormat.isMedium(320))
+    }
+
+    @Test
+    fun effectiveWidthPicksTheSideMatchingTheOrientation() {
+        // Portrait sizes to the min side, landscape to the max side.
+        assertEquals(110, WidgetFormat.effectiveWidthDp(110, 250, portrait = true))
+        assertEquals(250, WidgetFormat.effectiveWidthDp(110, 250, portrait = false))
+        // A missing (non-positive) preferred side falls back to the other.
+        assertEquals(250, WidgetFormat.effectiveWidthDp(0, 250, portrait = true))
+        assertEquals(110, WidgetFormat.effectiveWidthDp(110, 0, portrait = false))
+        assertEquals(0, WidgetFormat.effectiveWidthDp(0, 0, portrait = true))
+        assertEquals(0, WidgetFormat.effectiveWidthDp(0, 0, portrait = false))
     }
 
     @Test
@@ -124,4 +154,80 @@ class WidgetFormatTest {
     fun asOfFormatsAsClockTime() {
         assertTrue(WidgetFormat.formatAsOf(0L).matches(Regex("""\d{2}:\d{2}""")))
     }
+
+    @Test
+    fun formatAsOfUsesTheGivenTimeZone() {
+        // 09:05 in Toronto on a March EDT day is 13:05 UTC: the overload
+        // must honor the zone it is handed, not the device default.
+        val toronto = TimeZone.getTimeZone("America/Toronto")
+        val fetched = millisIn(toronto, 2026, Calendar.MARCH, 15, 9, 5)
+        assertEquals("09:05", WidgetFormat.formatAsOf(fetched, toronto))
+        assertEquals(
+            "13:05",
+            WidgetFormat.formatAsOf(fetched, TimeZone.getTimeZone("UTC")))
+    }
+
+    @Test
+    fun ageTextIsPlainClockTimeOnTheSameDay() {
+        val toronto = TimeZone.getTimeZone("America/Toronto")
+        val now = millisIn(toronto, 2026, Calendar.MARCH, 15, 14, 30)
+        val fetched = millisIn(toronto, 2026, Calendar.MARCH, 15, 9, 5)
+        assertEquals("09:05", WidgetFormat.ageText(fetched, now, toronto))
+    }
+
+    @Test
+    fun ageTextSaysYesterdayOnThePreviousCalendarDay() {
+        val toronto = TimeZone.getTimeZone("America/Toronto")
+        val now = millisIn(toronto, 2026, Calendar.MARCH, 15, 14, 30)
+        val fetched = millisIn(toronto, 2026, Calendar.MARCH, 14, 9, 5)
+        assertEquals(
+            "yesterday 09:05", WidgetFormat.ageText(fetched, now, toronto))
+    }
+
+    @Test
+    fun ageTextSaysYesterdayAcrossNewYear() {
+        val toronto = TimeZone.getTimeZone("America/Toronto")
+        val now = millisIn(toronto, 2026, Calendar.JANUARY, 1, 8, 15)
+        val fetched = millisIn(toronto, 2025, Calendar.DECEMBER, 31, 22, 40)
+        assertEquals(
+            "yesterday 22:40", WidgetFormat.ageText(fetched, now, toronto))
+    }
+
+    @Test
+    fun ageTextNamesTheDateEarlierInTheSameYear() {
+        val toronto = TimeZone.getTimeZone("America/Toronto")
+        val now = millisIn(toronto, 2026, Calendar.MARCH, 15, 14, 30)
+        val fetched = millisIn(toronto, 2026, Calendar.JANUARY, 5, 9, 5)
+        assertEquals("Jan 5, 09:05", WidgetFormat.ageText(fetched, now, toronto))
+    }
+
+    @Test
+    fun ageTextIncludesTheYearAcrossYears() {
+        val toronto = TimeZone.getTimeZone("America/Toronto")
+        val now = millisIn(toronto, 2026, Calendar.MARCH, 15, 14, 30)
+        val fetched = millisIn(toronto, 2025, Calendar.DECEMBER, 31, 9, 5)
+        assertEquals(
+            "Dec 31 2025, 09:05", WidgetFormat.ageText(fetched, now, toronto))
+    }
+
+    @Test
+    fun ageTextIsEmptyWhenNothingWasFetched() {
+        val toronto = TimeZone.getTimeZone("America/Toronto")
+        val now = millisIn(toronto, 2026, Calendar.MARCH, 15, 14, 30)
+        assertEquals("", WidgetFormat.ageText(0L, now, toronto))
+        assertEquals("", WidgetFormat.ageText(-1L, now, toronto))
+    }
+
+    /** Millis for a local wall-clock time in [timeZone] (month is Calendar's). */
+    private fun millisIn(
+        timeZone: TimeZone,
+        year: Int,
+        month: Int,
+        day: Int,
+        hour: Int,
+        minute: Int,
+    ): Long = Calendar.getInstance(timeZone, Locale.US).apply {
+        clear()
+        set(year, month, day, hour, minute, 0)
+    }.timeInMillis
 }
