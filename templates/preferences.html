@@ -33,7 +33,8 @@
                     phone. The portfolio widget picks a portfolio there; the
                     Watchlist widget shows your watched tickers. Each widget
                     gets its own read-only access. Revoke one here to
-                    disconnect that widget.</p>
+                    disconnect that widget.
+                    Changing your password also disconnects all widgets.</p>
                 <p id="widget-error" class="action-error" role="alert" hidden></p>
                 <ul id="widget-list" class="portfolio-manage-list"></ul>
             </div>
@@ -80,7 +81,9 @@
                  the owner-only People controls. -->
             <div class="card preferences-card" id="password-card">
                 <h3>Your password</h3>
-                <p>Change the password for your own account.</p>
+                <p>Change the password for your own account.
+                    Changing your password disconnects your phone widgets;
+                    reconnect them afterwards.</p>
                 <form id="password-change" class="portfolio-create">
                     <label for="change-current">Your current password</label>
                     <input id="change-current" name="current_password"

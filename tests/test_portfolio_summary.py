@@ -517,9 +517,9 @@ def test_summary_exposes_ticker_coverage_and_exclusions(client, fake_market):
 
 def test_summary_allocation_exclusions_ignore_short_and_flat(client,
                                                              fake_market):
-    """The headline's `unpriced` list stays as it was (every failed quote),
-    but the allocation list is long-only: a flat or short position that
-    cannot be quoted must not appear as an allocation exclusion."""
+    """A flat position needs no quote: its realized cost still feeds the
+    totals, so it is NOT unpriced even when unquotable. A short with a dead
+    quote stays unpriced. Neither appears in the long-only allocation list."""
     seed_transaction(ticker="LONG", date="2026-08-01", price=100.0, qty=10)
     seed_transaction(ticker="SHORT", date="2026-08-01", price=100.0, qty=4,
                      tx_type="SELL")
@@ -530,7 +530,7 @@ def test_summary_allocation_exclusions_ignore_short_and_flat(client,
                                             previous_close=99.0)
 
     body = client.get("/api/portfolio/summary").get_json()
-    assert body["unpriced"] == ["FLAT", "SHORT"]
+    assert body["unpriced"] == ["SHORT"]
     assert body["allocation_excluded"] == []
     assert [h["ticker"] for h in body["holdings"]] == ["LONG"]
 
@@ -629,19 +629,101 @@ def test_dusty_unrated_usd_cost_on_cad_quote_does_not_leak_nan_fx(
 
 
 def test_summary_dust_position_not_in_allocation_excluded(client, fake_market):
-    """Fractional residue (0.1 + 0.2 - 0.3) is flat, not a long: a dead
-    quote still lists it in headline `unpriced` (same as an exact flat),
-    but the allocation note must not name a phantom holding."""
+    """Fractional residue (0.1 + 0.2 - 0.3) is flat, not a long: it needs
+    no quote, so it is not unpriced and the allocation note must not name a
+    phantom holding. Its (zero) realized cost still feeds the totals."""
     seed_transaction(ticker="DUST", date="2026-08-01", price=100.0, qty=0.1)
     seed_transaction(ticker="DUST", date="2026-08-02", price=100.0, qty=0.2)
     seed_transaction(ticker="DUST", date="2026-08-03", price=100.0, qty=0.3,
                      tx_type="SELL")
-    # DUST absent from quotes -> no quote
+    # DUST absent from quotes -> no quote, and none is fetched for a flat
 
     body = client.get("/api/portfolio/summary").get_json()
-    assert body["unpriced"] == ["DUST"]
+    assert body["unpriced"] == []
     assert body["allocation_excluded"] == []
     assert body["holdings"] == []
+    assert body["cost_basis"] == pytest.approx(0.0)
+
+
+def test_flat_eur_transactions_unpriced_and_cost_excluded(client, fake_market):
+    """A flat ticker traded in an unsupported currency has no CAD cost we
+    can honestly state: it stays unpriced and contributes nothing."""
+    seed_transaction(ticker="EURX", date="2026-08-01", price=10.0, qty=5,
+                     currency="EUR", fx_rate=1.0)
+    seed_transaction(ticker="EURX", date="2026-08-02", price=12.0, qty=5,
+                     tx_type="SELL", currency="EUR", fx_rate=1.0)
+
+    body = client.get("/api/portfolio/summary").get_json()
+    assert body["unpriced"] == ["EURX"]
+    assert body["cost_basis"] == 0.0
+    assert body["total_gain"] == 0.0
+
+
+def test_flat_unrated_usd_without_live_fx_unpriced(client, fake_market):
+    """A flat ticker whose USD cost is unrated needs a live rate to state
+    its realized CAD cost; without one it is unpriced, cost excluded."""
+    seed_transaction(ticker="AAPL", date="2026-08-01", price=100.0, qty=5,
+                     currency="USD", fx_rate=None)
+    seed_transaction(ticker="AAPL", date="2026-08-02", price=110.0, qty=5,
+                     tx_type="SELL", currency="USD", fx_rate=None)
+    # fx_rates deliberately empty -> no live USDCAD rate
+
+    body = client.get("/api/portfolio/summary").get_json()
+    assert body["unpriced"] == ["AAPL"]
+    assert body["cost_basis"] == 0.0
+    assert body["total_gain"] == 0.0
+
+
+def test_flat_unrated_usd_cost_included_at_live_fx(client, fake_market):
+    """A flat ticker with unrated USD cost and a usable live rate states
+    its realized CAD cost at that rate (unrated -50 USD x 1.30 = -65 CAD,
+    so total_gain is +65) — with no quote in fake_market at all, proving
+    the flat path fetches none."""
+    seed_transaction(ticker="AAPL", date="2026-08-01", price=100.0, qty=5,
+                     currency="USD", fx_rate=None)
+    seed_transaction(ticker="AAPL", date="2026-08-02", price=110.0, qty=5,
+                     tx_type="SELL", currency="USD", fx_rate=None)
+    fake_market.fx_rates["USDCAD"] = 1.30
+
+    body = client.get("/api/portfolio/summary").get_json()
+    assert body["unpriced"] == []
+    assert body["cost_basis"] == pytest.approx(-65.0)
+    assert body["total_gain"] == pytest.approx(65.0)
+
+
+def test_flat_rated_usd_cost_included_without_fx(client, fake_market):
+    """A flat ticker with RATED USD rows needs no live FX and no quote:
+    its realized gain (sold 5×110 vs bought 5×100, all × stored 1.30)
+    shows in total_gain."""
+    seed_transaction(ticker="AAPL", date="2026-08-01", price=100.0, qty=5,
+                     currency="USD", fx_rate=1.30)
+    seed_transaction(ticker="AAPL", date="2026-08-02", price=110.0, qty=5,
+                     tx_type="SELL", currency="USD", fx_rate=1.30)
+    # fx_rates deliberately empty: no quote fetch, no FX call needed
+
+    body = client.get("/api/portfolio/summary").get_json()
+    assert body["unpriced"] == []
+    assert body["cost_basis"] == pytest.approx(-65.0)
+    assert body["total_value"] == 0.0
+    assert body["total_gain"] == pytest.approx(65.0)
+
+
+def test_nonflat_eur_tx_unpriced_even_with_cad_quote(client, fake_market):
+    """An open position traded in EUR is unpriced even when its live quote
+    says CAD: the transaction currency is unsupported, so no CAD cost can
+    be stated. (A USD tx with a CAD quote stays valid — pinned elsewhere.)"""
+    seed_transaction(ticker="EURX", date="2026-08-01", price=10.0, qty=5,
+                     currency="EUR", fx_rate=1.0)
+    fake_market.quotes["EURX"] = make_quote("EURX", price=12.0,
+                                            previous_close=10.0,
+                                            currency="CAD")
+
+    body = client.get("/api/portfolio/summary").get_json()
+    assert body["unpriced"] == ["EURX"]
+    assert body["cost_basis"] == 0.0
+    assert body["total_value"] == 0.0
+    assert body["allocation_excluded"] == [
+        {"ticker": "EURX", "reason": "unsupported currency: EUR"}]
 
 
 def test_summary_unrated_cost_fx_outage_names_allocation_exclusion(

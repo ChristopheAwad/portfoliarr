@@ -18,6 +18,7 @@
 import hashlib
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,7 @@ def test_create_stores_hash_not_plaintext(client, fresh_db):
 @pytest.mark.parametrize("body", [
     {}, {"portfolio_id": "1"}, {"portfolio_id": True},
     {"portfolio_id": 0}, {"portfolio_id": -1}, {"portfolio_id": 1.5},
+    {"portfolio_id": 2**63},  # past SQLite's signed-64-bit id range
 ])
 def test_create_rejects_bad_portfolio_id(client, body):
     assert client.post("/api/widget/tokens", json=body).status_code == 400
@@ -306,6 +308,237 @@ def test_widget_summary_all_quotes_fail(client, fake_market):
     assert body["total_gain_pct"] is None
 
 
+# ── ID bounds / touch throttle / owner join / cap+replace / headers ─────
+
+def _seed_token_rows(count, user_id=CLIENT_USER_ID, start=0):
+    """Seed `count` token rows directly at the db layer (fast cap setup;
+    route-level creation is exercised separately at the boundary)."""
+    ids = []
+    for i in range(start, start + count):
+        ids.append(db.create_widget_token(
+            user_id, main_portfolio_id(), token_hash(f"seed-{user_id}-{i}"),
+            "2026-01-01T00:00:00+00:00"))
+    return ids
+
+
+def test_delete_huge_token_id_is_404_without_db_bind(client, monkeypatch):
+    calls = []
+
+    def spy_delete(token_id, user_id):
+        calls.append(token_id)
+        return False
+
+    monkeypatch.setattr(db, "delete_widget_token", spy_delete)
+    res = client.delete("/api/widget/tokens/9223372036854775808")  # 2**63
+    assert res.status_code == 404
+    assert calls == [], "an out-of-range id must never reach SQLite binding"
+
+
+def test_touch_within_hour_leaves_last_used_unchanged(client, fake_market):
+    created = create_token(client).get_json()
+    token, token_id = created["token"], created["id"]
+    recent = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(
+        timespec="seconds")
+    db.touch_widget_token(token_id, recent)
+    assert client.get(
+        "/api/widget/summary", headers=auth(token)).status_code == 200
+    assert db.get_widget_token(token_hash(token))["last_used_at"] == recent
+
+    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(
+        timespec="seconds")
+    db.touch_widget_token(token_id, old)
+    assert client.get(
+        "/api/widget/summary", headers=auth(token)).status_code == 200
+    assert db.get_widget_token(token_hash(token))["last_used_at"] != old
+
+
+@pytest.mark.parametrize("stored", [
+    "not-a-timestamp",
+    # naive (no tzinfo) counts as stale even when recent
+    datetime.now(timezone.utc).replace(tzinfo=None).isoformat(
+        timespec="seconds"),
+], ids=["malformed", "naive"])
+def test_touch_malformed_or_naive_last_used_is_touched(
+        client, fake_market, stored):
+    created = create_token(client).get_json()
+    token, token_id = created["token"], created["id"]
+    db.touch_widget_token(token_id, stored)
+    assert client.get(
+        "/api/widget/summary", headers=auth(token)).status_code == 200
+    assert db.get_widget_token(token_hash(token))["last_used_at"] != stored
+
+
+def test_touch_failure_still_serves_200(client, fake_market, monkeypatch,
+                                        caplog):
+    token = create_token(client).get_json()["token"]
+
+    def boom(token_id, used_at):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(db, "touch_widget_token", boom)
+    with caplog.at_level("WARNING"):
+        res = client.get("/api/widget/summary", headers=auth(token))
+    assert res.status_code == 200
+    assert res.get_json()["portfolio_name"] == "Main"
+    assert any("event=widget_token_touch_failed" in r.getMessage()
+               for r in caplog.records)
+    assert token not in "".join(r.getMessage() for r in caplog.records)
+
+
+def test_token_for_other_users_portfolio_has_no_name_and_401(
+        client, fake_market):
+    bob_id = seed_user("bob")
+    bob_pid = db.get_portfolios(bob_id)[0]["id"]
+    plain = "cross-token-abcdefghijklmnopqrstuvwxyz"
+    token_id = db.create_widget_token(
+        CLIENT_USER_ID, bob_pid, token_hash(plain),
+        "2026-01-01T00:00:00+00:00")
+    row = db.get_widget_token(token_hash(plain))
+    assert row["portfolio_name"] is None
+    listed = {item["id"]: item
+              for item in client.get("/api/widget/tokens").get_json()}
+    assert listed[token_id]["portfolio_name"] is None
+    assert client.get(
+        "/api/widget/summary", headers=auth(plain)).status_code == 401
+
+
+def test_21st_token_at_cap_is_409(client):
+    _seed_token_rows(20)
+    res = create_token(client)
+    assert res.status_code == 409
+    assert res.get_json() == {
+        "error": "widget token limit reached;"
+                 " revoke a token in Preferences first"}
+    assert res.headers.get("Cache-Control") == "no-store"
+    assert len(client.get("/api/widget/tokens").get_json()) == 20
+
+
+def test_create_with_replace_at_cap_succeeds_and_old_token_dies(
+        client, fake_market):
+    created = create_token(client).get_json()
+    old_token, old_id = created["token"], created["id"]
+    _seed_token_rows(19, start=100)  # 20 total, at the cap
+    res = client.post("/api/widget/tokens", json={
+        "portfolio_id": main_portfolio_id(), "replace_token_id": old_id})
+    assert res.status_code == 201
+    new_token = res.get_json()["token"]
+    listed = client.get("/api/widget/tokens").get_json()
+    assert len(listed) == 20
+    assert old_id not in {item["id"] for item in listed}
+    assert client.get(
+        "/api/widget/summary", headers=auth(old_token)).status_code == 401
+    assert client.get(
+        "/api/widget/summary", headers=auth(new_token)).status_code == 200
+
+
+def test_replace_other_users_token_is_404(client):
+    bob_id = seed_user("bob")
+    bob_pid = db.get_portfolios(bob_id)[0]["id"]
+    bob_token_id = db.create_widget_token(
+        bob_id, bob_pid, token_hash("bob-token"),
+        "2026-01-01T00:00:00+00:00")
+    res = client.post("/api/widget/tokens", json={
+        "portfolio_id": main_portfolio_id(),
+        "replace_token_id": bob_token_id})
+    assert res.status_code == 404
+    assert res.get_json() == {"error": "token not found"}
+    assert client.get("/api/widget/tokens").get_json() == []
+
+
+@pytest.mark.parametrize("raw", [True, "1", 0, -1, 1.5, None, 2**63],
+                         ids=["bool", "str", "zero", "neg", "float",
+                              "null", "huge"])
+def test_create_rejects_invalid_replace_token_id(client, raw):
+    res = client.post("/api/widget/tokens", json={
+        "portfolio_id": main_portfolio_id(), "replace_token_id": raw})
+    assert res.status_code == 400
+    assert res.get_json() == {
+        "error": "replace_token_id must be a positive integer"}
+
+
+def test_widget_summary_flat_dead_ticker_returns_realized_gain(
+        client, fake_market):
+    """A fully-sold ticker needs no quote: its realized gain is reported
+    and it is NOT listed unpriced, even though the quote would fail."""
+    pid = main_portfolio_id()
+    db.add_transaction("DEAD", "2026-01-02", 100.0, 5.0, "CAD", "BUY",
+                       1.0, portfolio_id=pid)
+    db.add_transaction("DEAD", "2026-01-03", 110.0, 5.0, "CAD", "SELL",
+                       1.0, portfolio_id=pid)
+    # "DEAD" deliberately absent from the fake market
+    token = create_token(client).get_json()["token"]
+    res = client.get("/api/widget/summary", headers=auth(token))
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["unpriced"] == []
+    assert body["total_value"] == 0.0
+    assert body["total_gain"] == pytest.approx(50.0)
+
+
+def test_widget_responses_are_no_store(client, fake_market):
+    created = create_token(client)
+    assert created.status_code == 201
+    assert created.headers.get("Cache-Control") == "no-store"
+    token, token_id = created.get_json()["token"], created.get_json()["id"]
+
+    listed = client.get("/api/widget/tokens")
+    assert listed.status_code == 200
+    assert listed.headers.get("Cache-Control") == "no-store"
+
+    ok = client.get("/api/widget/summary", headers=auth(token))
+    assert ok.status_code == 200
+    assert ok.headers.get("Cache-Control") == "no-store"
+
+    unauth = client.get("/api/widget/summary")
+    assert unauth.status_code == 401
+    assert unauth.headers.get("Cache-Control") == "no-store"
+
+    revoked = client.delete(f"/api/widget/tokens/{token_id}")
+    assert revoked.status_code == 204
+    assert revoked.headers.get("Cache-Control") == "no-store"
+
+
+def test_origin_mismatch_post_is_403_and_creates_nothing(client):
+    res = client.post("/api/widget/tokens",
+                      json={"portfolio_id": main_portfolio_id()},
+                      headers={"Origin": "http://evil.example"})
+    assert res.status_code == 403
+    assert res.get_json() == {"error": "forbidden origin"}
+    assert res.headers.get("Cache-Control") == "no-store"
+    assert client.get("/api/widget/tokens").get_json() == []
+
+
+def test_same_origin_post_ok(client):
+    res = client.post("/api/widget/tokens",
+                      json={"portfolio_id": main_portfolio_id()},
+                      headers={"Origin": "http://localhost"})
+    assert res.status_code == 201
+
+
+def test_no_origin_post_ok(client):
+    # The Android widget sends no Origin at all.
+    assert create_token(client).status_code == 201
+
+
+def test_origin_mismatch_delete_is_403_and_token_survives(
+        client, fake_market):
+    created = create_token(client).get_json()
+    res = client.delete(f"/api/widget/tokens/{created['id']}",
+                        headers={"Origin": "http://evil.example"})
+    assert res.status_code == 403
+    assert client.get(
+        "/api/widget/summary",
+        headers=auth(created["token"])).status_code == 200
+
+
+def test_bearer_get_is_exempt_from_origin_check(client, fake_market):
+    token = create_token(client).get_json()["token"]
+    res = client.get("/api/widget/summary",
+                     headers={**auth(token),
+                              "Origin": "http://evil.example"})
+    assert res.status_code == 200
+
+
 # ── Preferences UI source pins (creation is native; web lists/revokes) ───
 
 def test_preferences_has_widget_card():
@@ -322,3 +555,23 @@ def test_preferences_js_lists_and_revokes_only():
     assert "DELETE" in segment
     assert "POST" not in segment, "the web UI must not create widget tokens"
     assert "localStorage" not in segment, "tokens never touch localStorage"
+
+
+def test_preferences_js_revoke_confirm_and_states():
+    js = (ROOT / "static/js/preferences.js").read_text()
+    segment = js.split("manageWidgetTokens", 1)[1]
+    # showConfirm resolves true/false (never null): Cancel must abort.
+    assert "showConfirm" in segment
+    assert "if (!confirmed) return;" in segment
+    assert "showPrompt" not in segment
+    # In-flight guard, loading + empty states, local-day dates.
+    assert "target.disabled = true" in segment
+    assert "Loading widgets..." in segment
+    assert "No widgets connected yet..." in segment
+    assert "getFullYear" in segment and "getDate" in segment
+    assert "slice(0, 10)" not in segment
+    # Password change (server revokes tokens) refreshes the widget list.
+    assert "portfoliarr:widgets-reload" in js
+    prefs = (ROOT / "templates/preferences.html").read_text()
+    assert "Changing your password also disconnects all widgets." in prefs
+    assert "Changing your password disconnects your phone widgets;" in prefs

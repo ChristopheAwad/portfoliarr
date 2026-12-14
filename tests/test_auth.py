@@ -7,6 +7,7 @@
 # signed-out browser. NO network is ever touched: fake_market stands in
 # for Yahoo wherever a route body would fetch quotes.
 
+import hashlib
 import logging
 import sqlite3
 import sys
@@ -756,6 +757,44 @@ def test_password_change_stale_cas_answers_401(client, monkeypatch):
     assert response.status_code == 401
     assert response.get_json() == {"error": "session expired"}
     assert client.get("/api/watchlist").status_code == 401
+
+
+def test_password_change_revokes_widget_tokens(client, fake_market):
+    """Changing the web password deletes the user's widget tokens in the
+    same write, so a bearer issued before the change answers 401 after."""
+    plain = "widget-token-abcdefghijklmnopqrstuvwxyz"
+    token_hash = hashlib.sha256(plain.encode("utf-8")).hexdigest()
+    pid = db.get_portfolios(1)[0]["id"]
+    db.create_widget_token(1, pid, token_hash, "2026-01-01T00:00:00+00:00")
+    headers = {"Authorization": f"Bearer {plain}"}
+    assert client.get("/api/widget/summary",
+                      headers=headers).status_code == 200
+    res = client.post("/api/auth/password", json={
+        "current_password": TESTER_PASSWORD,
+        "new_password": "brand-new-key-1"})
+    assert res.status_code == 204
+    assert db.get_widget_token(token_hash) is None
+    assert client.get("/api/widget/summary",
+                      headers=headers).status_code == 401
+
+
+def test_count_users_only_computed_for_setup_gate(client, monkeypatch):
+    """The gate must not pay a COUNT(*) on every request: only the
+    auth_setup branch needs setup-mode, so it computes it lazily there.
+    A signed-in request returns before any counting; the setup page
+    (with users present) counts exactly once and redirects to login."""
+    calls = []
+    real_count = db.count_users
+
+    def counting():
+        calls.append(1)
+        return real_count()
+
+    monkeypatch.setattr(db, "count_users", counting)
+    assert client.get("/api/watchlist").status_code == 200
+    assert calls == []
+    assert browser().get("/auth/setup").status_code == 302
+    assert calls == [1]
 
 
 def test_setup_stamps_the_committed_tuple(fresh_db, monkeypatch):

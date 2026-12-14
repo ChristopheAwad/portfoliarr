@@ -142,6 +142,9 @@ def test_watchlist_quotes_skip_failed_symbols(client, fake_market):
     assert body["symbols"] == ["AAPL", "BAD"]   # both rows exist
     assert len(body["quotes"]) == 1             # only one is quotable
     assert body["quotes"][0]["name"] == "Apple Inc"
+    # Session payload is unchanged by the widget divergence: names are
+    # served and there is no truncated_count (that key is widget-only).
+    assert "truncated_count" not in body
 
 
 def test_watchlist_name_failure_degrades_to_none(client, fake_market):

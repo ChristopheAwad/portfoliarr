@@ -35,6 +35,7 @@ from pathlib import Path
 
 # sqlite3 is part of Python's standard library — no pip install needed.
 # It talks to a self-contained database file on disk.
+import logging
 import secrets
 import sqlite3
 
@@ -54,6 +55,8 @@ import perf
 # directory. That way the app finds its data no matter where you launch
 # `python app.py` from.
 DB_PATH = Path(__file__).resolve().parent / "instance" / "portfolio.db"
+
+logger = logging.getLogger(__name__)
 
 
 def _connect(*, timeout=5.0):
@@ -389,50 +392,83 @@ def init():
         # portfolio widget); 'watchlist' rows have portfolio_id NULL and read
         # the owner's own watchlist. created_at / last_used_at are ISO-8601
         # UTC strings (SQLite has no timestamp type), display-only facts.
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS widget_tokens (
+        _widget_tokens_schema = """
+            CREATE TABLE {name} (
                 id           INTEGER PRIMARY KEY,
                 user_id      INTEGER NOT NULL REFERENCES users(id),
                 portfolio_id INTEGER REFERENCES portfolios(id),
                 scope        TEXT NOT NULL DEFAULT 'portfolio',
                 token_hash   TEXT NOT NULL UNIQUE,
                 created_at   TEXT NOT NULL,
-                last_used_at TEXT
+                last_used_at TEXT,
+                CONSTRAINT check_scope_pid CHECK (
+                    (scope = 'watchlist' AND portfolio_id IS NULL)
+                    OR (scope = 'portfolio' AND portfolio_id IS NOT NULL))
             )
             """
+        conn.execute(_widget_tokens_schema.format(
+            name="IF NOT EXISTS widget_tokens"))
+        _widget_token_rows = conn.execute(
+            "PRAGMA table_info(widget_tokens)").fetchall()
+        widget_token_columns = {row[1] for row in _widget_token_rows}
+        _portfolio_id_row = next(
+            (row for row in _widget_token_rows if row[1] == "portfolio_id"),
+            None)
+        _sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master"
+            " WHERE type = 'table' AND name = 'widget_tokens'").fetchone()
+        _table_sql_upper = ((_sql_row[0] or "") if _sql_row else "").upper()
+        _needs_rebuild = (
+            "scope" not in widget_token_columns
+            or (_portfolio_id_row is not None and _portfolio_id_row[3])
+            or "CHECK" not in _table_sql_upper
         )
-        widget_token_columns = {
-            row[1]
-            for row in conn.execute("PRAGMA table_info(widget_tokens)").fetchall()
-        }
-        if "scope" not in widget_token_columns:
-            # Migration: a pre-scope table has portfolio_id NOT NULL and no
-            # scope. SQLite cannot drop NOT NULL in place, so rebuild. Every
-            # pre-scope row was a portfolio credential by definition.
-            conn.execute(
-                """
-                CREATE TABLE widget_tokens_scoped (
-                    id           INTEGER PRIMARY KEY,
-                    user_id      INTEGER NOT NULL REFERENCES users(id),
-                    portfolio_id INTEGER REFERENCES portfolios(id),
-                    scope        TEXT NOT NULL DEFAULT 'portfolio',
-                    token_hash   TEXT NOT NULL UNIQUE,
-                    created_at   TEXT NOT NULL,
-                    last_used_at TEXT
-                )
-                """
-            )
+        if _needs_rebuild:
+            # Rebuild (pre-scope, NOT NULL pid, or missing scope CHECK).
+            # Keep only rows a live user can own: watchlist rows name no
+            # portfolio; portfolio rows must name that user's portfolio.
+            # A leftover shadow from an interrupted run is dropped first.
+            conn.execute("DROP TABLE IF EXISTS widget_tokens_scoped")
+            conn.execute(_widget_tokens_schema.format(
+                name="widget_tokens_scoped"))
+            _has_scope = "scope" in widget_token_columns
+            _scope_expr = "scope" if _has_scope else "'portfolio'"
+            _valid_owner = (
+                "EXISTS (SELECT 1 FROM users"
+                " WHERE users.id = widget_tokens.user_id)")
+            _valid_portfolio = (
+                "EXISTS (SELECT 1 FROM portfolios p"
+                " WHERE p.id = widget_tokens.portfolio_id"
+                " AND p.user_id = widget_tokens.user_id)")
+            if _has_scope:
+                _keep = (
+                    _valid_owner
+                    + " AND ((scope = 'watchlist' AND portfolio_id IS NULL)"
+                    + " OR (scope = 'portfolio' AND portfolio_id IS NOT NULL"
+                    + f" AND {_valid_portfolio}))")
+            else:
+                _keep = (
+                    _valid_owner
+                    + " AND portfolio_id IS NOT NULL"
+                    + f" AND {_valid_portfolio}")
+            _before = conn.execute(
+                "SELECT COUNT(*) FROM widget_tokens").fetchone()[0]
             conn.execute(
                 "INSERT INTO widget_tokens_scoped"
                 " (id, user_id, portfolio_id, scope, token_hash, created_at,"
-                " last_used_at)"
-                " SELECT id, user_id, portfolio_id, 'portfolio', token_hash,"
-                " created_at, last_used_at FROM widget_tokens"
+                f" last_used_at) SELECT id, user_id, portfolio_id,"
+                f" {_scope_expr}, token_hash, created_at, last_used_at"
+                f" FROM widget_tokens WHERE {_keep}"
             )
+            _after = conn.execute(
+                "SELECT COUNT(*) FROM widget_tokens_scoped").fetchone()[0]
             conn.execute("DROP TABLE widget_tokens")
             conn.execute(
                 "ALTER TABLE widget_tokens_scoped RENAME TO widget_tokens")
+            if _before - _after > 0:
+                logger.warning(
+                    "event=widget_tokens_migration_dropped dropped=%d"
+                    " kept=%d", _before - _after, _after)
 
         # Install-wide manual classification overrides (#62). When Yahoo has
         # no breakdown for a fund (country/region) or a concept does not apply
@@ -873,6 +909,8 @@ def set_password_and_bump(user_id, password_hash, expected_version=None):
                 (password_hash, user_id, expected_version),
             )
         if cursor.rowcount > 0:
+            conn.execute(
+                "DELETE FROM widget_tokens WHERE user_id = ?", (user_id,))
             return "ok"
         exists = conn.execute(
             "SELECT 1 FROM users WHERE id = ?", (user_id,)
@@ -1367,17 +1405,43 @@ def delete_transactions_for_ticker(ticker, portfolio_id):
 # readable or revocable by anyone but its user.
 # ---------------------------------------------------------------------------
 
+MAX_WIDGET_TOKENS_PER_USER = 20
+
+
 def create_widget_token(user_id, portfolio_id, token_hash, created_at,
-                        scope="portfolio"):
+                        scope="portfolio", replace_token_id=None):
     """Insert one scoped credential. Returns the new row's id.
 
     The route has already proven the portfolio belongs to the user (for a
     'portfolio' token) or that the caller owns the watchlist (for a
-    'watchlist' token, where portfolio_id is None). This is the dumb
-    writer, like add_transaction. `token_hash` is the SHA-256 hex of the
-    plaintext token, which is never stored.
+    'watchlist' token, where portfolio_id is None). `token_hash` is the
+    SHA-256 hex of the plaintext token, which is never stored.
+
+    With `replace_token_id`, that owned row is deleted in the SAME
+    transaction first, so a reconfigure at the cap still fits. Raises
+    ValueError("replace_not_owned") for a missing/other-user row, or
+    ValueError("widget_token_cap") at MAX_WIDGET_TOKENS_PER_USER rows —
+    the route maps both to HTTP errors; neither writes anything.
     """
     with _connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if replace_token_id is not None:
+            owned = conn.execute(
+                "SELECT 1 FROM widget_tokens WHERE id = ? AND user_id = ?",
+                (replace_token_id, user_id),
+            ).fetchone()
+            if owned is None:
+                raise ValueError("replace_not_owned")
+            conn.execute(
+                "DELETE FROM widget_tokens WHERE id = ? AND user_id = ?",
+                (replace_token_id, user_id),
+            )
+        count = conn.execute(
+            "SELECT COUNT(*) FROM widget_tokens WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()[0]
+        if count >= MAX_WIDGET_TOKENS_PER_USER:
+            raise ValueError("widget_token_cap")
         cursor = conn.execute(
             "INSERT INTO widget_tokens"
             " (user_id, portfolio_id, scope, token_hash, created_at)"
@@ -1406,6 +1470,7 @@ def get_widget_token(token_hash):
                    t.last_used_at, p.name AS portfolio_name
             FROM widget_tokens t
             LEFT JOIN portfolios p ON p.id = t.portfolio_id
+                AND p.user_id = t.user_id
             WHERE t.token_hash = ?
             """,
             (token_hash,),
@@ -1441,6 +1506,7 @@ def list_widget_tokens(user_id):
                    t.last_used_at, p.name AS portfolio_name
             FROM widget_tokens t
             LEFT JOIN portfolios p ON p.id = t.portfolio_id
+                AND p.user_id = t.user_id
             WHERE t.user_id = ?
             ORDER BY t.id
             """,

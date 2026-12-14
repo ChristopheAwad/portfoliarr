@@ -424,6 +424,8 @@
                 form.reset();
                 reportPassword("");
                 showToast("Password changed", "success");
+                window.dispatchEvent(
+                    new CustomEvent("portfoliarr:widgets-reload"));
                 return;
             }
             if (response.status !== 401) {
@@ -457,11 +459,24 @@
     }
 
     function day(iso) {
-        return iso ? iso.slice(0, 10) : "";
+        if (!iso) return "";
+        const date = new Date(iso);
+        if (Number.isNaN(date.getTime())) return "";
+        const month = String(date.getMonth() + 1).padStart(2, "0");
+        const dayOfMonth = String(date.getDate()).padStart(2, "0");
+        return `${date.getFullYear()}-${month}-${dayOfMonth}`;
     }
+
+    let firstLoad = true;
 
     function render(tokens) {
         list.replaceChildren();
+        if (!tokens.length) {
+            const empty = document.createElement("li");
+            empty.textContent = "No widgets connected yet...";
+            list.append(empty);
+            return;
+        }
         for (const token of tokens) {
             const row = document.createElement("li");
             row.dataset.id = token.id;
@@ -472,8 +487,7 @@
                 ? "Watchlist" : (token.portfolio_name ?? "Portfolio");
             const name = document.createElement("span");
             name.textContent = displayName;
-            // Dates are ISO-8601 UTC from the server; only the day part is
-            // useful in a management list.
+            // Dates arrive as ISO UTC from the server; show the local day.
             const meta = document.createElement("small");
             const used = token.last_used_at
                 ? `last used ${day(token.last_used_at)}` : "never used";
@@ -491,14 +505,23 @@
 
     async function load() {
         report("");
+        if (firstLoad) {
+            list.replaceChildren();
+            const loading = document.createElement("li");
+            loading.textContent = "Loading widgets...";
+            list.append(loading);
+        }
         try {
             const response = await fetch("/api/widget/tokens");
             if (!response.ok) {
+                list.replaceChildren();
                 report(`Could not load widgets (HTTP ${response.status})`);
                 return;
             }
+            firstLoad = false;
             render(await response.json());
         } catch {
+            list.replaceChildren();
             report("Could not reach the server.");
         }
     }
@@ -506,13 +529,15 @@
     list.addEventListener("click", async (event) => {
         const target = event.target.closest("button[data-action='revoke']");
         const row = target?.closest("li[data-id]");
-        if (!row) return;
-        const confirmed = await showPrompt({
+        if (!target || !row || target.disabled) return;
+        const confirmed = await showConfirm({
             title: "Revoke this widget?",
             message: "The widget stops updating until you connect it again.",
             confirmLabel: "Revoke", danger: true,
         });
-        if (confirmed === null) return;
+        if (!confirmed) return;
+        if (target.disabled) return;
+        target.disabled = true;
         report("");
         try {
             const response = await fetch(
@@ -526,8 +551,12 @@
             }
         } catch {
             report("Could not reach the server.");
+        } finally {
+            target.disabled = false;
         }
     });
+
+    window.addEventListener("portfoliarr:widgets-reload", () => { load(); });
 
     load();
 })();
