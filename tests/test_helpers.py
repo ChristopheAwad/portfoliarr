@@ -112,29 +112,50 @@ class TestDeriveFxRatesForRows:
 class TestImportTextOrError:
     """Shared body check for both import routes."""
 
-    def test_returns_text_on_success(self):
+    def test_returns_text_and_default_tsv_format_on_success(self):
         with app_module.app.test_request_context(
                 json={"text": "CM\t16 Mar 2026\t132.55\t1.296383"}):
-            text, error = _import_text_or_error()
+            text, fmt, error = _import_text_or_error()
         assert text == "CM\t16 Mar 2026\t132.55\t1.296383"
+        assert fmt == "tsv"
         assert error is None
+
+    def test_accepts_explicit_ws_format(self):
+        with app_module.app.test_request_context(
+                json={"text": "x", "format": "ws"}):
+            text, fmt, error = _import_text_or_error()
+        assert text == "x"
+        assert fmt == "ws"
+        assert error is None
+
+    @pytest.mark.parametrize("value", [None, "", "TSV", "WS", 1])
+    def test_rejects_invalid_format(self, value):
+        with app_module.app.test_request_context(
+                json={"text": "x", "format": value}):
+            text, fmt, error = _import_text_or_error()
+        assert text is None
+        assert fmt is None
+        assert error[1] == 400
 
     def test_rejects_no_body(self):
         with app_module.app.test_request_context():
-            text, error = _import_text_or_error()
+            text, fmt, error = _import_text_or_error()
         assert text is None
+        assert fmt is None
         assert error[1] == 400
 
     def test_rejects_blank_text(self):
         with app_module.app.test_request_context(json={"text": "   "}):
-            text, error = _import_text_or_error()
+            text, fmt, error = _import_text_or_error()
         assert text is None
+        assert fmt is None
         assert error[1] == 400
 
     def test_rejects_non_dict_body(self):
         with app_module.app.test_request_context(json=["rows"]):
-            text, error = _import_text_or_error()
+            text, fmt, error = _import_text_or_error()
         assert text is None
+        assert fmt is None
         assert error[1] == 400
 
 

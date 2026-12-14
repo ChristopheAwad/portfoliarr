@@ -9,8 +9,10 @@ This module knows nothing about Flask or HTTP — routes decide that.
 """
 
 import math
+import re
 import threading
 import time
+import unicodedata
 from concurrent.futures import Future
 from numbers import Real
 
@@ -1633,6 +1635,22 @@ def get_price_on(symbol, date_iso):
     return price
 
 
+def _search_raw(query, max_results):
+    """Run one Yahoo search and record its duration. Returns raw hit dicts.
+
+    Shared by the navbar's search and the WS importer's listing resolver;
+    both need the same yf.Search call and perf metric, but different fields.
+    """
+    started = time.perf_counter()
+    try:
+        hits = yf.Search(query, max_results=max_results).quotes
+    except Exception:
+        perf.record("market.search", (time.perf_counter() - started) * 1000)
+        raise
+    perf.record("market.search", (time.perf_counter() - started) * 1000)
+    return hits or []
+
+
 def search_tickers(query, limit=8):
     """Search Yahoo's ticker universe for a free-text query.
 
@@ -1659,12 +1677,7 @@ def search_tickers(query, limit=8):
     Raises on network failure — the boundary rule: this layer reports,
     the route layer decides the HTTP response.
     """
-    started = time.perf_counter()
-    try:
-        hits = yf.Search(query, max_results=limit).quotes
-    except Exception:
-        perf.record("market.search", (time.perf_counter() - started) * 1000)
-        raise
+    hits = _search_raw(query, max_results=limit)
     results = []
     for hit in hits:
         symbol = hit.get("symbol")
@@ -1678,8 +1691,150 @@ def search_tickers(query, limit=8):
             "exchange": hit.get("exchDisp") or hit.get("exchange"),
             "type": hit.get("typeDisp"),
         })
-    perf.record("market.search", (time.perf_counter() - started) * 1000)
     return results
+
+
+# ── WS importer: ticker resolution ────────────────────────────────────
+#
+# A WS sentence carries a bare symbol plus description segments (issuer,
+# fund name, or series). A bare symbol can be ambiguous on Yahoo (CAGE is a
+# US ETF, while the CIBC fund described in the line is CAGE.TO). Resolve by
+# searching Yahoo for the bare symbol, keeping listings based on that symbol
+# (including dotted class forms such as CGL.C -> CGL-C.TO), and matching a
+# description segment by normalized equality or word-boundary prefix. A
+# single match wins; an exact symbol beside other matches is ambiguous;
+# otherwise a single TSX (.TO) match is preferred over other listings. No
+# match or an unresolved tie is an error — the importer never falls back to
+# the possibly-wrong bare symbol.
+
+def normalize_listing_name(name):
+    """Normalize a fund/listing name for comparison."""
+    if not isinstance(name, str):
+        return ""
+    ascii_name = unicodedata.normalize("NFKD", name).encode(
+        "ascii", "ignore").decode("ascii")
+    ascii_name = ascii_name.casefold().replace("&", " and ")
+    normalized = re.sub(r"[^a-z0-9]+", " ", ascii_name).strip()
+    return re.sub(r"\betftm\b", "etf", normalized)
+
+
+def _ws_description_parts(name_parts):
+    if isinstance(name_parts, str):
+        raw_parts = [name_parts]
+    elif isinstance(name_parts, (list, tuple)):
+        raw_parts = list(name_parts)
+    else:
+        raw_parts = []
+    return [part.strip() for part in raw_parts
+            if isinstance(part, str) and part.strip()]
+
+
+def _ws_symbol_matches(source, symbol):
+    """True when a Yahoo symbol is a listing of the WS source ticker.
+
+    Allows exchange suffixes (CAGE -> CAGE.TO / CAGE.NE) and Wealthsimple's
+    dotted class form (CGL.C -> CGL-C.TO) without matching unrelated tickers
+    that merely share a prefix (CAGEX is not CAGE).
+    """
+    if symbol == source:
+        return True
+    source_alt = source.replace(".", "-")
+    root = symbol.rsplit(".", 1)[0] if "." in symbol else symbol
+    return root == source or root == source_alt
+
+
+def _ws_name_matches(part_norm, candidate_norm):
+    if not part_norm or not candidate_norm:
+        return False
+    if part_norm == candidate_norm:
+        return True
+    return (candidate_norm.startswith(part_norm + " ")
+            or part_norm.startswith(candidate_norm + " "))
+
+
+def select_ws_listing(source_ticker, name_parts, candidates):
+    """Pick one Yahoo symbol matching the WS bare ticker + description.
+
+    `name_parts` is one string or a sequence of description segments
+    (issuer/fund/series). A candidate matches when any segment equals a
+    normalized long/short name or is a word-boundary prefix of it (e.g.
+    "iShares Gold Bullion ETF" matches "... ETF (Non-Hedged)"). Pure:
+    takes raw Yahoo search hits. Raises ValueError with a user-safe reason
+    when no candidate or no single safe candidate matches.
+    """
+    source = source_ticker.strip().upper() if isinstance(
+        source_ticker, str) else ""
+    parts = _ws_description_parts(name_parts)
+    part_norms = {
+        normalize_listing_name(part) for part in parts
+    } - {""}
+    if not source or not part_norms:
+        raise ValueError(
+            f"WS ticker {source or source_ticker!r} has no description to match")
+
+    matches = set()
+    for hit in candidates or []:
+        if not isinstance(hit, dict):
+            continue
+        raw_symbol = hit.get("symbol")
+        if not isinstance(raw_symbol, str):
+            continue
+        symbol = raw_symbol.strip().upper()
+        if not symbol or not _ws_symbol_matches(source, symbol):
+            continue
+        names = {
+            normalize_listing_name(hit.get("longname")),
+            normalize_listing_name(hit.get("shortname")),
+        } - {""}
+        if any(_ws_name_matches(part, candidate_name)
+               for part in part_norms for candidate_name in names):
+            matches.add(symbol)
+
+    label = " / ".join(parts)
+    if not matches:
+        raise ValueError(
+            f"WS ticker {source} matches no Yahoo listing for '{label}'")
+    if len(matches) == 1:
+        return next(iter(matches))
+    # An exact-symbol match beside another listing is ambiguous (e.g. a
+    # company trading under the same name on US and TSX exchanges). Among
+    # prefixed CDR/class listings, prefer the primary TSX (.TO) listing.
+    if source in matches:
+        raise ValueError(
+            f"WS ticker {source} matches multiple Yahoo listings: "
+            + ", ".join(sorted(matches)))
+    tsx_matches = sorted(s for s in matches if s.endswith(".TO"))
+    if len(tsx_matches) == 1:
+        return tsx_matches[0]
+    raise ValueError(
+        f"WS ticker {source} matches multiple Yahoo listings: "
+        + ", ".join(sorted(matches)))
+
+
+def resolve_ws_ticker(source_ticker, name_parts):
+    """Search Yahoo for the WS bare ticker and return its unique listing."""
+    source = source_ticker.strip().upper() if isinstance(
+        source_ticker, str) else ""
+    if not source:
+        raise ValueError("WS ticker is required")
+    parts = _ws_description_parts(name_parts)
+    if not any(normalize_listing_name(part) for part in parts):
+        raise ValueError(
+            f"WS ticker {source} has no description to match")
+    queries = [source]
+    if "." in source:
+        alt = source.replace(".", "-")
+        if alt != source:
+            queries.append(alt)
+    hits = []
+    last_error = None
+    for query in queries:
+        hits.extend(_search_raw(query, max_results=10))
+        try:
+            return select_ws_listing(source, name_parts, hits)
+        except ValueError as exc:
+            last_error = exc
+    raise last_error
 
 
 # ── Volume leaders — "what's hot today" sidebar tab ───────────────────

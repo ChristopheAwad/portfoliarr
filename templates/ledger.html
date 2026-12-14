@@ -203,9 +203,17 @@
                      a textarea needs no multipart handling anywhere.
                      Format (one per line, tab-separated):
                          CM<TAB>16 Mar 2026<TAB>132.55<TAB>1.296383
-                     Every row is logged as a BUY — the format has no
-                     side column (documented in the hint below). -->
+                     The TSV format logs every row as a BUY (no side column);
+                     the WS sentence format accepts Bought rows only. Both
+                     rules are documented in the hint below. -->
                 <div id="import-panel" class="import-panel" hidden>
+                    <div class="import-format">
+                        <label for="import-format">Format</label>
+                        <select id="import-format">
+                            <option value="tsv" selected>Tab-separated</option>
+                            <option value="ws">WS</option>
+                        </select>
+                    </div>
                     <textarea id="import-text" rows="6"
                               placeholder="One transaction per line, four tab-separated columns:&#10;CM&#9;16 Mar 2026&#9;132.55&#9;1.296383"></textarea>
                     <div class="import-actions">
@@ -216,7 +224,7 @@
                         <button type="button" id="import-commit-btn" hidden>Import</button>
                         <button type="button" id="import-close-btn" class="btn-quiet">Close</button>
                     </div>
-                    <p class="import-hint">
+                    <p class="import-hint" id="import-hint">
                         Every row is logged as a BUY. Ticker must be Yahoo's form
                         (CM = NYSE/USD, CM.TO = TSX/CAD). Rows already in the
                         ledger are marked "Possible Duplicate"; importing them

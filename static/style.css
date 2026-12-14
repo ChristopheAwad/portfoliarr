@@ -2147,6 +2147,33 @@ input[type="date"]::-moz-placeholder {
     border-radius: var(--radius-md);
 }
 
+.import-format {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.import-format label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.import-format select {
+    padding: 6px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    background: var(--card-bg);
+    color: var(--text-primary);
+    font-size: 13px;
+    outline: none;
+}
+
+.import-format select:focus {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+}
+
 /* Monospace: the paste is column-aligned tab-separated data, and only a
    monospace font keeps those columns visually lined up. */
 .import-panel textarea {
@@ -2242,6 +2269,10 @@ input[type="date"]::-moz-placeholder {
 
 .import-row-bad {
     color: var(--red-neg);
+}
+
+.import-row-skipped {
+    color: var(--text-secondary);
 }
 
 /* #31: possible duplicates are loud (bold red) but never block the
@@ -3074,6 +3105,13 @@ input[type="date"]::-moz-placeholder {
     .card {
         padding: 14px;
         margin-bottom: 14px;
+    }
+
+    /* The format picker stretches to a thumb-sized control beside its label. */
+    .import-format select {
+        flex: 1 1 auto;
+        min-width: 0;
+        padding: 11px 10px;
     }
 
     /* The log form goes vertical: one control per full-width row (flex

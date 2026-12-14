@@ -1703,14 +1703,16 @@ if (prefillTicker) {
 }
 
 // ---------------------------------------------------------------------------
-// IMPORT PANEL — bulk-load a pasted batch of transactions. The format is
-// four tab-separated columns per line: ticker, "16 Mar 2026" date, price,
-// qty; every row is a BUY (the format has no side column — see the panel's
-// hint text). Two phases, mirroring the backend's two routes:
-//   Preview -> POST /api/transactions/import/preview — parses + quote-checks
-//              server-side, writes NOTHING; the report is the whole truth
-//   Commit  -> POST /api/transactions/import/commit — the SAME text again;
-//              the server re-parses and writes only the rows that pass
+// IMPORT PANEL — bulk-load a pasted batch of transactions. Two formats:
+//   TSV — four tab-separated columns per line: ticker, "16 Mar 2026" date,
+//         price, qty; every row is a BUY.
+//   WS  — Wealthsimple sentences, one per line (Bought only); the server
+//         resolves each ticker to its Yahoo listing from the fund name.
+// Two phases, mirroring the backend's two routes:
+//   Preview -> POST /api/transactions/import/preview — parses, resolves and
+//              quote-checks server-side, writes NOTHING; report is truth
+//   Commit  -> POST /api/transactions/import/commit — the SAME text+format
+//              again; the server re-parses and writes only passing rows
 // The frontend never parses or edits rows: it ships the paste verbatim to
 // both routes, so the server's verdict is the single source of truth and
 // nothing the browser did in between can change what gets stored.
@@ -1718,21 +1720,88 @@ if (prefillTicker) {
 
 const importBtn = document.querySelector("#import-btn");
 const importPanel = document.querySelector("#import-panel");
+const importFormatSelect = document.querySelector("#import-format");
 const importTextEl = document.querySelector("#import-text");
+const importHintEl = document.querySelector("#import-hint");
 const importPreviewBtn = document.querySelector("#import-preview-btn");
 const importCommitBtn = document.querySelector("#import-commit-btn");
 const importCloseBtn = document.querySelector("#import-close-btn");
 const importReportEl = document.querySelector("#import-report");
+const FORMAT_COPY = {
+    tsv: {
+        placeholder:
+            "One transaction per line, four tab-separated columns:\n" +
+            "CM\t16 Mar 2026\t132.55\t1.296383",
+        hint:
+            "Every row is logged as a BUY. Ticker must be Yahoo's form " +
+            "(CM = NYSE/USD, CM.TO = TSX/CAD). Rows already in the ledger " +
+            'are marked "Possible Duplicate"; importing them asks for ' +
+            "confirmation.",
+    },
+    ws: {
+        placeholder:
+            "One transaction per line, WS sentence format:\n" +
+            "CAGE - CIBC Asset Management Inc. - Avantis CIBC All-equity " +
+            "Asset Allocation ETF: Bought 0.9167 shares at $23.17 per " +
+            "share (executed at 2026-10-05)",
+        hint:
+            "One Bought transaction per line in WS sentence form. The " +
+            "ticker is resolved to its Yahoo listing from the fund name " +
+            'and shown in the preview. Sold rows are rejected. Rows already ' +
+            'in the ledger are marked "Possible Duplicate"; importing them ' +
+            "asks for confirmation.",
+    },
+};
 let previewPortfolioId = null;
 let previewText = null;
+let previewFormat = null;
 // How many rows the LAST preview flagged as possible duplicates. Drives
 // the explicit confirmation in the commit handler below; reset whenever
-// the paste changes, because a stale count must never gate a new import.
+// the paste or format changes, because a stale count must never gate a
+// new import.
 let previewDuplicateCount = 0;
-importTextEl.addEventListener("input", () => {
+
+function syncImportFormat() {
+    const copy = FORMAT_COPY[importFormatSelect.value] || FORMAT_COPY.tsv;
+    importTextEl.placeholder = copy.placeholder;
+    importHintEl.textContent = copy.hint;
+}
+
+function invalidateImportPreview(clearReport) {
     previewPortfolioId = null;
+    previewText = null;
+    previewFormat = null;
     previewDuplicateCount = 0;
     importCommitBtn.hidden = true;
+    if (clearReport) {
+        importReportEl.textContent = "";
+        importReportEl.hidden = true;
+    }
+}
+
+function previewRequestIsCurrent(epoch, text, format) {
+    if (epoch !== portfolioEpoch()) return false;
+    if (text !== importTextEl.value) return false;
+    if (format !== importFormatSelect.value) return false;
+    return true;
+}
+
+function commitRequestIsCurrent(epoch) {
+    if (epoch !== portfolioEpoch()) return false;
+    if (!currentPortfolioId()) return false;
+    if (previewPortfolioId !== currentPortfolioId()) return false;
+    if (previewText !== importTextEl.value) return false;
+    if (previewFormat !== importFormatSelect.value) return false;
+    return true;
+}
+
+syncImportFormat();
+importTextEl.addEventListener("input", () => {
+    invalidateImportPreview(false);
+});
+importFormatSelect.addEventListener("change", () => {
+    syncImportFormat();
+    invalidateImportPreview(true);
 });
 
 // Toggle the panel. The hidden attribute is the one source of truth — no
@@ -1764,9 +1833,13 @@ function renderImportReport(payload, summaryText) {
 
     const summary = document.createElement("p");
     summary.className = "import-summary";
+    const skippedCount = payload.skipped_count || 0;
+    const skippedText = skippedCount > 0
+        ? `, ${skippedCount} skipped` : "";
     summary.textContent =
         summaryText ||
-        `${payload.valid_count} valid, ${payload.invalid_count} invalid`;
+        `${payload.valid_count} valid, ${payload.invalid_count} invalid` +
+        skippedText;
     importReportEl.append(summary);
 
     // #31: the possible-duplicate count line, bold red. `|| 0` guards the
@@ -1783,7 +1856,12 @@ function renderImportReport(payload, summaryText) {
 
     for (const row of payload.rows) {
         const line = document.createElement("p");
-        if (row.error !== null) {
+        if (row.skipped === true) {
+            line.className = "import-row-skipped";
+            line.textContent =
+                `Line ${row.line}: ${row.raw} — skipped (` +
+                `${row.skip_reason || "non-transaction line"})`;
+        } else if (row.error !== null) {
             line.className = "import-row-bad";
             line.textContent = `Line ${row.line}: ${row.raw} — ${row.error}`;
         } else {
@@ -1792,7 +1870,8 @@ function renderImportReport(payload, summaryText) {
             // qtys (1.296383) honest without trailing-zero spam.
             line.className = "import-row-ok";
             line.textContent =
-                `Line ${row.line}: BUY ${formatNumber(row.qty, 4)} ` +
+                `Line ${row.line}: ${row.transaction_type} ` +
+                `${formatNumber(row.qty, 4)} ` +
                 `${row.ticker} @ ${formatNumber(row.price)} ` +
                 `${row.currency} on ${row.transaction_date}`;
             // The per-row tag: a span (not a string) so only the marker
@@ -1828,32 +1907,35 @@ importPreviewBtn.addEventListener("click", async () => {
     if (!currentPortfolioId()) return;
     const epoch = portfolioEpoch();
     const text = importTextEl.value;
+    const format = importFormatSelect.value;
     try {
         const response = await fetch(`/api/transactions/import/preview${portfolioQuery()}`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text }),
+            body: JSON.stringify({ text, format }),
         });
-        if (epoch !== portfolioEpoch() || text !== importTextEl.value) return;
+        if (!previewRequestIsCurrent(epoch, text, format)) return;
         if (!response.ok) {
             const err = await response.json().catch(() => null);
+            if (!previewRequestIsCurrent(epoch, text, format)) return;
             showImportError(
                 err?.error || `Preview failed (HTTP ${response.status})`
             );
             return;
         }
         const payload = await response.json();
-        if (epoch !== portfolioEpoch() || text !== importTextEl.value) return;
+        if (!previewRequestIsCurrent(epoch, text, format)) return;
         renderImportReport(payload);
         previewPortfolioId = currentPortfolioId();
         previewText = text;
+        previewFormat = format;
         previewDuplicateCount = payload.duplicate_count || 0;
         importCommitBtn.hidden = payload.valid_count === 0;
         importCommitBtn.textContent =
             `Import ${payload.valid_count} row` +
             `${payload.valid_count === 1 ? "" : "s"}`;
     } catch (err) {
-        if (epoch !== portfolioEpoch()) return;
+        if (!previewRequestIsCurrent(epoch, text, format)) return;
         console.error("import preview failed:", err);
         showImportError("Could not reach the server — is it running?");
     }
@@ -1869,7 +1951,8 @@ importPreviewBtn.addEventListener("click", async () => {
 // write. Cancelling keeps the Import button visible for a re-preview.
 importCommitBtn.addEventListener("click", async () => {
     if (!currentPortfolioId() || previewPortfolioId !== currentPortfolioId() ||
-        previewText !== importTextEl.value) {
+        previewText !== importTextEl.value ||
+        previewFormat !== importFormatSelect.value) {
         importCommitBtn.hidden = true;
         showImportError("Preview again for this portfolio before importing.");
         return;
@@ -1888,33 +1971,36 @@ importCommitBtn.addEventListener("click", async () => {
             confirmLabel: "Import anyway",
         });
         if (!confirmed) return; // the button stays visible for a re-preview
-        // The modal is async: the paste or the portfolio may have changed
-        // while it was open, and a stale verdict must not commit.
+        // The modal is async: the paste, format or portfolio may have
+        // changed while it was open, and a stale verdict must not commit.
         if (!currentPortfolioId() || previewPortfolioId !== currentPortfolioId() ||
-            previewText !== importTextEl.value) {
+            previewText !== importTextEl.value ||
+            previewFormat !== importFormatSelect.value) {
             importCommitBtn.hidden = true;
             showImportError("Preview again for this portfolio before importing.");
             return;
         }
     }
     const epoch = portfolioEpoch();
+    const text = importTextEl.value;
     importCommitBtn.hidden = true;
     try {
         const response = await fetch(`/api/transactions/import/commit${portfolioQuery()}`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: importTextEl.value }),
+            body: JSON.stringify({ text, format: previewFormat }),
         });
-        if (epoch !== portfolioEpoch()) return;
+        if (!commitRequestIsCurrent(epoch)) return;
         if (!response.ok) {
             const err = await response.json().catch(() => null);
+            if (!commitRequestIsCurrent(epoch)) return;
             showImportError(
                 err?.error || `Import failed (HTTP ${response.status})`
             );
             return;
         }
         const payload = await response.json();
-        if (epoch !== portfolioEpoch()) return;
+        if (!commitRequestIsCurrent(epoch)) return;
         if (payload.failed.length > 0) {
             // Partial success: show ONLY what failed (the imported rows
             // are already visible in the ledger behind the panel), with
@@ -1931,15 +2017,14 @@ importCommitBtn.addEventListener("click", async () => {
         } else {
             showImportSuccess(payload.imported);
         }
-        // One paste, one commit — the next write needs a fresh preview:
-        // clear the duplicate count with the button's stale verdict.
-        importCommitBtn.hidden = true;
-        previewDuplicateCount = 0;
+        // One paste, one commit — the next write needs a fresh preview.
+        // Keep the report visible as the receipt.
+        invalidateImportPreview(false);
         // Pull the truth immediately rather than waiting for the next poll
         // (same rule as the log form's submit handler).
         refreshLedgerViews();
     } catch (err) {
-        if (epoch !== portfolioEpoch()) return;
+        if (!commitRequestIsCurrent(epoch)) return;
         console.error("import commit failed:", err);
         showImportError("Could not reach the server — is it running?");
     }
@@ -2249,9 +2334,7 @@ function resetPortfolioViews(hasPortfolio) {
     ledgerStale = false;
     ++ledgerRequestId;
     ++closedSalesRequestId;
-    previewPortfolioId = null;
-    previewText = null;
-    importCommitBtn.hidden = true;
+    invalidateImportPreview(false);
     importReportEl.hidden = true;
     paintLatestBuy(null);
     setLedgerMessage(hasPortfolio ? "Loading portfolio..." : "No portfolios available");
