@@ -29,9 +29,10 @@ enum class WidgetLayout { SMALL, MEDIUM, WIDE }
  * androidx.* imports, so WidgetFormatTest runs on a plain JVM in CI — the
  * only automated coverage this feature can have outside pytest source pins.
  *
- * Width buckets: 2 launcher cells is ~110dp (SMALL), 3-4 cells from
- * [MEDIUM_MIN_WIDTH_DP]dp (MEDIUM, adds total return), and
- * [WIDE_MIN_WIDTH_DP]dp and up (WIDE, adds the portfolio name). The
+ * Width buckets are measured, not counted in cells: below
+ * [MEDIUM_MIN_WIDTH_DP]dp (SMALL) the value and day lines share the
+ * space; from there up (MEDIUM) the total-return line fits; from
+ * [WIDE_MIN_WIDTH_DP]dp up (WIDE) the portfolio name fits too. The
  * launcher reports a min/max width pair per orientation; [effectiveWidthDp]
  * picks the side that matches the current orientation so a portrait phone
  * and its landscape twin do not swap layouts mid-resize.
