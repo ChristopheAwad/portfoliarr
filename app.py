@@ -5604,21 +5604,63 @@ def mark_import_duplicates(rows, existing):
     return count
 
 
+def _import_cost_basis_summary(rows):
+    """Summarize the CAD cost basis that the preview's valid rows add.
+
+    Pure and read-only: no DB or network. Returns
+    (cost_basis_added, unavailable_count). Every valid import row is a
+    BUY with no fee, so its cost is price * qty * its own stored fx_rate
+    — the same formula the dashboard's cost basis uses. Possible
+    duplicates count because commit writes them after confirmation;
+    skipped and errored rows do not count.
+
+    A row converts only when its currency is USD or CAD and its fx_rate
+    is usable. If ANY valid row cannot convert, cost_basis_added is None
+    (never a partial sum that looks complete) and unavailable_count says
+    how many valid rows lacked a conversion. With no valid rows, the
+    total is 0.0 and the count is 0. Preview's rate comes from its own
+    derivation (including the live-rate fallback), so a later commit can
+    derive a different live rate for the same row.
+    """
+    total = 0.0
+    unavailable_count = 0
+    for row in rows:
+        if row.get("skipped") or row["error"] is not None:
+            continue
+        rate = row.get("fx_rate")
+        if (row.get("currency") not in ("USD", "CAD")
+                or not _usable_fx_rate(rate)):
+            unavailable_count += 1
+            continue
+        product = row["price"] * row["qty"] * rate
+        new_total = total + product
+        if not math.isfinite(product) or not math.isfinite(new_total):
+            unavailable_count += 1
+            continue
+        total = new_total
+    if unavailable_count:
+        return None, unavailable_count
+    return total, 0
+
+
 @app.route("/api/transactions/import/preview", methods=["POST"])
 def import_preview():
     """Parse the paste and quote-check its tickers. Writes NOTHING.
 
     Body {"text": ..., "format": "tsv" | "ws"}; missing format means "tsv".
     Returns {"rows": [...], "valid_count": n, "invalid_count": m,
-    "skipped_count": s, "duplicate_count": k}, where valid rows are
-    decorated with their yfinance-derived "currency", the date-derived
-    "fx_rate" (the USDCAD close on that row's own date) AND the boolean
-    "duplicate" flag from mark_import_duplicates — so the user sees
-    exactly what commit will store, conversion fact included, plus which
-    rows already exist in the ledger. WS account-activity rows are counted
-    as skipped and excluded from valid/invalid. The zero-writes rule is
-    what makes the preview trustworthy: the ledger is untouched, so
-    previewing is always safe.
+    "skipped_count": s, "duplicate_count": k, "cost_basis_added": x,
+    "cost_basis_unavailable_count": u}, where valid rows are decorated
+    with their yfinance-derived "currency", the date-derived "fx_rate"
+    (the USDCAD close on that row's own date) AND the boolean "duplicate"
+    flag from mark_import_duplicates — so the user sees exactly what
+    commit will store, conversion fact included, plus which rows already
+    exist in the ledger. cost_basis_added is the CAD cost basis all valid
+    rows add (possible duplicates included), or null with u = the number
+    of valid rows lacking an honest CAD conversion. WS account-activity
+    rows are counted as skipped and excluded from valid/invalid. The
+    zero-writes rule is what makes the preview trustworthy: the ledger
+    is untouched, so previewing is always safe.
     """
     _start_telemetry_action("import_preview")
     text, fmt, error = _import_text_or_error()
@@ -5665,6 +5707,8 @@ def import_preview():
     valid_count = sum(1 for row in rows
                       if not row.get("skipped") and row["error"] is None)
     invalid_count = len(rows) - valid_count - skipped_count
+    cost_basis_added, cost_basis_unavailable_count = (
+        _import_cost_basis_summary(rows))
     _record_import_outcome(valid_count, reasons)
     return jsonify({
         "rows": rows,
@@ -5672,6 +5716,8 @@ def import_preview():
         "invalid_count": invalid_count,
         "skipped_count": skipped_count,
         "duplicate_count": duplicate_count,
+        "cost_basis_added": cost_basis_added,
+        "cost_basis_unavailable_count": cost_basis_unavailable_count,
     })
 
 
