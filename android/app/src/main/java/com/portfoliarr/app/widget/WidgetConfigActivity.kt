@@ -138,10 +138,10 @@ class WidgetConfigActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         // First resume (fresh create) is a no-op. After a trip into the
-        // app from a blocked state, re-read the server/session the user
-        // may just have fixed: success clears the blocked UI and lists
-        // portfolios, failure shows the blocked state again.
-        if (resumedOnce && blocked) {
+        // app via Open Portfoliarr, re-read the server/session the user may
+        // just have fixed: success clears any blocked/failed UI and lists
+        // portfolios, failure shows the blocked state.
+        if (resumedOnce) {
             resumedOnce = false
             if (initialize()) {
                 loadPortfolios()
@@ -208,6 +208,7 @@ class WidgetConfigActivity : AppCompatActivity() {
         retry.visibility = View.GONE
         retry.isEnabled = false
         openApp.visibility = View.VISIBLE
+        openApp.isEnabled = true
     }
 
     /**
@@ -226,6 +227,7 @@ class WidgetConfigActivity : AppCompatActivity() {
         connect.isEnabled = !isBusy
         retry.isEnabled = !isBusy
         spinner.isEnabled = !isBusy
+        openApp.isEnabled = !isBusy
     }
 
     /** Announce the current pick to accessibility services, by name. */

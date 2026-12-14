@@ -23,7 +23,7 @@ To change the URL later, clear the app's storage in Android settings and enter i
 
 ## Home-screen widgets
 
-The app has home-screen widgets for your portfolio total and for your watchlist. First set the server URL in the app and sign in. Then add a widget from your launcher's widget picker and tap it to connect it.
+The app has home-screen widgets for your portfolio total and for your watchlist. First set the server URL in the app and sign in. Then add a widget from your launcher's widget picker. The connect screen opens when you add it; if you cancel, tap the widget to connect it later.
 
 Widgets refresh about every 30 minutes. You can also tap the refresh button on a widget to refresh at once.
 

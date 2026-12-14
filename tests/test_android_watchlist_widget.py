@@ -135,9 +135,9 @@ def test_watchlist_main_layout_ids():
     button = _find_by_id(root, "widget_watchlist_refresh_button")
     assert _attr(button, "layout_width") == "48dp", \
         "widget_watchlist_refresh_button must be a 48dp tap target (layout_width)"
-    assert _attr(button, "layout_height") in ("48dp", "match_parent"), \
-        "widget_watchlist_refresh_button must be at least 48dp tall " \
-        "(48dp, or the full widget height)"
+    assert _attr(button, "layout_height") == "48dp", \
+        "widget_watchlist_refresh_button must be 48dp tall (the header row " \
+        "is wrap_content, so match_parent would collapse it)"
     assert any(_attr(el, "contentDescription") for el in button.iter()), \
         "widget_watchlist_refresh_button must carry a contentDescription"
     empty = _find_by_id(root, "widget_watchlist_empty")
@@ -357,6 +357,9 @@ def test_watchlist_a11y_and_action_strings_exist_and_are_ascii():
         "widget_asof_stale",
         "widget_a11y_portfolio",
         "widget_a11y_watchlist",
+        "widget_a11y_watchlist_one",
+        "widget_a11y_unavailable",
+        "widget_unknown_time",
         "widget_a11y_row",
         "widget_a11y_row_unavailable",
         "widget_a11y_up",

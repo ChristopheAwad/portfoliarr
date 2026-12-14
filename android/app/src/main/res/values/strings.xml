@@ -67,11 +67,14 @@
     <string name="widget_no_server">Open Portfoliarr and set your server first</string>
     <string name="widget_no_token">Tap to connect this widget</string>
     <string name="widget_prices_unavailable">Prices unavailable</string>
-    <string name="widget_error">Couldn\'t refresh. Tap refresh.</string>
+    <string name="widget_error">Couldn\'t refresh. Use the refresh button.</string>
     <string name="widget_asof_stale">stale %1$s</string>
     <string name="widget_a11y_day_vs_prev">Day change vs previous close</string>
     <string name="widget_a11y_portfolio">%1$s. %2$s %3$s. %4$s %5$s. %6$s</string>
     <string name="widget_a11y_watchlist">Watchlist. %1$d symbols. %2$s</string>
+    <string name="widget_a11y_watchlist_one">Watchlist. 1 symbol. %1$s</string>
+    <string name="widget_a11y_unavailable">%1$s. %2$s</string>
+    <string name="widget_unknown_time">unknown time</string>
     <string name="widget_a11y_row">%1$s, %2$s, %3$s %4$s</string>
     <string name="widget_a11y_row_unavailable">%1$s, price unavailable</string>
     <string name="widget_a11y_up">up</string>

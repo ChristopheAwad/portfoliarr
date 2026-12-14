@@ -14,6 +14,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
+        android:minHeight="48dp"
         android:orientation="horizontal">
 
         <TextView
@@ -30,9 +31,10 @@
             tools:ignore="HardcodedText" />
 
         <TextView
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginStart="6dp"
+            android:layout_weight="1"
             android:ellipsize="end"
             android:includeFontPadding="false"
             android:singleLine="true"
@@ -43,7 +45,7 @@
 
         <FrameLayout
             android:layout_width="48dp"
-            android:layout_height="match_parent"
+            android:layout_height="48dp"
             android:layout_marginStart="4dp"
             android:gravity="center">
 
@@ -88,7 +90,7 @@
             android:gravity="end"
             android:includeFontPadding="false"
             android:singleLine="true"
-            android:text="299.12"
+            android:text="299.12 CAD"
             android:textColor="@color/widget_text"
             android:textSize="12sp"
             tools:ignore="HardcodedText" />
@@ -100,7 +102,7 @@
             android:ellipsize="end"
             android:includeFontPadding="false"
             android:singleLine="true"
-            android:text="+4.20 (+1.42%)"
+            android:text="+1.42%"
             android:textColor="@color/widget_up"
             android:textSize="12sp"
             tools:ignore="HardcodedText" />
@@ -137,7 +139,7 @@
             android:gravity="end"
             android:includeFontPadding="false"
             android:singleLine="true"
-            android:text="512.08"
+            android:text="512.08 USD"
             android:textColor="@color/widget_text"
             android:textSize="12sp"
             tools:ignore="HardcodedText" />
@@ -149,7 +151,7 @@
             android:ellipsize="end"
             android:includeFontPadding="false"
             android:singleLine="true"
-            android:text="+2.31 (+0.45%)"
+            android:text="+0.45%"
             android:textColor="@color/widget_up"
             android:textSize="12sp"
             tools:ignore="HardcodedText" />
@@ -186,7 +188,7 @@
             android:gravity="end"
             android:includeFontPadding="false"
             android:singleLine="true"
-            android:text="31.45"
+            android:text="31.45 CAD"
             android:textColor="@color/widget_text"
             android:textSize="12sp"
             tools:ignore="HardcodedText" />
@@ -198,7 +200,7 @@
             android:ellipsize="end"
             android:includeFontPadding="false"
             android:singleLine="true"
-            android:text="-0.18 (-0.57%)"
+            android:text="-0.57%"
             android:textColor="@color/widget_down"
             android:textSize="12sp"
             tools:ignore="HardcodedText" />

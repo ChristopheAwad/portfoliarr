@@ -50,11 +50,13 @@ enum class WidgetLayout { SMALL, MEDIUM, WIDE }
  */
 object WidgetFormat {
 
-    // 2 launcher cells is ~110dp; from ~180dp there is room for the
-    // total-return line (MEDIUM), and from ~250dp (about 4 cells) for the
-    // portfolio name too (WIDE).
-    const val MEDIUM_MIN_WIDTH_DP = 180
-    const val WIDE_MIN_WIDTH_DP = 250
+    // The buckets are sized from the MEASURED content budget, not the cell
+    // count: the 48dp refresh rail, 16dp padding and 12sp floor leave
+    // (width - 68dp) for text. Below ~260dp the value/day/as-of rows fit
+    // only as weighted, ellipsized text; MEDIUM adds the total-return line
+    // once that fits; WIDE adds the portfolio name from ~320dp.
+    const val MEDIUM_MIN_WIDTH_DP = 260
+    const val WIDE_MIN_WIDTH_DP = 320
 
     // Formatters are created per call: DecimalFormat and SimpleDateFormat
     // are NOT thread-safe, and a widget repaint can come from the main

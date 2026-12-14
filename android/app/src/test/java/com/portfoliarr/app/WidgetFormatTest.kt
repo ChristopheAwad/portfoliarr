@@ -20,26 +20,26 @@ import java.util.TimeZone
 class WidgetFormatTest {
 
     @Test
-    fun wideLayoutStartsAtTheFourCellWidth() {
+    fun wideLayoutStartsWhereTheNameLineFits() {
         assertFalse(WidgetFormat.isWide(110))
-        assertFalse(WidgetFormat.isWide(179))
-        assertFalse(WidgetFormat.isWide(180))
-        assertFalse(WidgetFormat.isWide(249))
-        assertTrue(WidgetFormat.isWide(250))
+        assertFalse(WidgetFormat.isWide(259))
+        assertFalse(WidgetFormat.isWide(260))
+        assertFalse(WidgetFormat.isWide(319))
         assertTrue(WidgetFormat.isWide(320))
+        assertTrue(WidgetFormat.isWide(400))
     }
 
     @Test
     fun layoutBucketsBreakAtTheMediumAndWideWidths() {
         assertEquals(WidgetLayout.SMALL, WidgetFormat.layoutForWidth(110))
-        assertEquals(WidgetLayout.SMALL, WidgetFormat.layoutForWidth(179))
-        assertEquals(WidgetLayout.MEDIUM, WidgetFormat.layoutForWidth(180))
-        assertEquals(WidgetLayout.MEDIUM, WidgetFormat.layoutForWidth(249))
-        assertEquals(WidgetLayout.WIDE, WidgetFormat.layoutForWidth(250))
-        assertFalse(WidgetFormat.isMedium(179))
-        assertTrue(WidgetFormat.isMedium(180))
-        assertTrue(WidgetFormat.isMedium(249))
-        assertFalse(WidgetFormat.isMedium(250))
+        assertEquals(WidgetLayout.SMALL, WidgetFormat.layoutForWidth(259))
+        assertEquals(WidgetLayout.MEDIUM, WidgetFormat.layoutForWidth(260))
+        assertEquals(WidgetLayout.MEDIUM, WidgetFormat.layoutForWidth(319))
+        assertEquals(WidgetLayout.WIDE, WidgetFormat.layoutForWidth(320))
+        assertFalse(WidgetFormat.isMedium(259))
+        assertTrue(WidgetFormat.isMedium(260))
+        assertTrue(WidgetFormat.isMedium(319))
+        assertFalse(WidgetFormat.isMedium(320))
     }
 
     @Test
@@ -182,6 +182,15 @@ class WidgetFormatTest {
         val fetched = millisIn(toronto, 2026, Calendar.MARCH, 14, 9, 5)
         assertEquals(
             "yesterday 09:05", WidgetFormat.ageText(fetched, now, toronto))
+    }
+
+    @Test
+    fun ageTextSaysYesterdayAcrossNewYear() {
+        val toronto = TimeZone.getTimeZone("America/Toronto")
+        val now = millisIn(toronto, 2026, Calendar.JANUARY, 1, 8, 15)
+        val fetched = millisIn(toronto, 2025, Calendar.DECEMBER, 31, 22, 40)
+        assertEquals(
+            "yesterday 22:40", WidgetFormat.ageText(fetched, now, toronto))
     }
 
     @Test

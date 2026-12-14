@@ -280,8 +280,14 @@ def test_widget_colors_meet_contrast():
 def test_preview_layouts_exist():
     portfolio = source(f"{RES}/layout/widget_preview_portfolio.xml")
     watchlist = source(f"{RES}/layout/widget_preview_watchlist.xml")
-    assert portfolio.strip(), "widget_preview_portfolio.xml is empty"
-    assert watchlist.strip(), "widget_preview_watchlist.xml is empty"
+    assert "12,345.60 CAD" in portfolio, \
+        "the picker preview must show the real value format"
+    assert "Day +50.00 (+1.02%)" in portfolio, \
+        "the picker preview must show the real day-change format"
+    assert "+1.42%" in watchlist, \
+        "watchlist preview rows must show the painted change-percent format"
+    assert "+4.20 (+1.42%)" not in watchlist, \
+        "watchlist preview must not claim a money change the factory never paints"
     assert "<ListView" not in watchlist, \
         "the watchlist picker preview must not use a ListView the launcher " \
         "cannot bind outside a widget host"
@@ -412,10 +418,10 @@ def test_widget_format_is_pure():
     enum = fmt[fmt.index("enum class WidgetLayout"):]
     assert enum.index("SMALL") < enum.index("MEDIUM") < enum.index("WIDE"), \
         "WidgetLayout must stay ordered SMALL, MEDIUM, WIDE"
-    assert re.search(r"MEDIUM_MIN_WIDTH_DP\s*=\s*180\b", fmt), \
-        "the medium layout starts at 180dp"
-    assert re.search(r"WIDE_MIN_WIDTH_DP\s*=\s*250\b", fmt), \
-        "the wide layout starts at 250dp"
+    assert re.search(r"MEDIUM_MIN_WIDTH_DP\s*=\s*260\b", fmt), \
+        "the medium layout starts where the total line fits (260dp)"
+    assert re.search(r"WIDE_MIN_WIDTH_DP\s*=\s*320\b", fmt), \
+        "the wide layout starts where the name line fits (320dp)"
     for pattern in (r"fun layoutForWidth\s*\(", r"fun isMedium\s*\(",
                     r"fun isWide\s*\(", r"fun effectiveWidthDp\s*\(",
                     r"fun formatAsOf\s*\(", r"fun ageText\s*\("):
@@ -629,6 +635,9 @@ def test_frozen_widget_strings_exist_and_are_ascii():
         "widget_asof_stale",
         "widget_a11y_portfolio",
         "widget_a11y_watchlist",
+        "widget_a11y_watchlist_one",
+        "widget_a11y_unavailable",
+        "widget_unknown_time",
         "widget_a11y_row",
         "widget_a11y_row_unavailable",
         "widget_a11y_up",

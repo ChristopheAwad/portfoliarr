@@ -109,8 +109,7 @@ class WatchlistWidgetFactory(
                 R.string.widget_a11y_row,
                 row.symbol,
                 priceText,
-                if (WatchlistFormat.isUp(row.change ?: 0.0))
-                    context.getString(R.string.widget_a11y_up)
+                if (up) context.getString(R.string.widget_a11y_up)
                 else context.getString(R.string.widget_a11y_down),
                 pctText))
         views.setTextColor(

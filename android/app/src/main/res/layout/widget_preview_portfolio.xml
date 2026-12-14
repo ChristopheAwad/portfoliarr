@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Static preview for the widget picker (android:previewLayout). Mirrors
-     the medium portfolio layout with representative numbers; never inflated
-     by RemoteViews. -->
+<!-- Static preview for the widget picker (android:previewLayout). The picker
+     renders it at the widget's minimum 2x1 size, so it mirrors the SMALL
+     layout (value, day change, fetch time) rather than the wider buckets;
+     never inflated by RemoteViews. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
@@ -19,6 +20,18 @@
         android:layout_weight="1"
         android:orientation="vertical">
 
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:includeFontPadding="false"
+            android:singleLine="true"
+            android:text="12,345.60 CAD"
+            android:textColor="@color/widget_text"
+            android:textSize="15sp"
+            android:textStyle="bold"
+            tools:ignore="HardcodedText" />
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -28,20 +41,7 @@
             <TextView
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:ellipsize="end"
-                android:includeFontPadding="false"
-                android:singleLine="true"
-                android:text="12,345.60 CAD"
-                android:textColor="@color/widget_text"
-                android:textSize="15sp"
-                android:textStyle="bold"
-                tools:ignore="HardcodedText" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
+                android:layout_weight="1.4"
                 android:ellipsize="end"
                 android:includeFontPadding="false"
                 android:singleLine="true"
@@ -49,35 +49,17 @@
                 android:textColor="@color/widget_up"
                 android:textSize="12sp"
                 tools:ignore="HardcodedText" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
 
             <TextView
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
                 android:layout_weight="1"
                 android:ellipsize="end"
                 android:includeFontPadding="false"
                 android:singleLine="true"
                 android:text="as of 09:41"
                 android:textColor="@color/widget_text_muted"
-                android:textSize="12sp"
-                tools:ignore="HardcodedText" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:ellipsize="end"
-                android:includeFontPadding="false"
-                android:singleLine="true"
-                android:text="Total +234.50 (+23.45%)"
-                android:textColor="@color/widget_up"
                 android:textSize="12sp"
                 tools:ignore="HardcodedText" />
         </LinearLayout>

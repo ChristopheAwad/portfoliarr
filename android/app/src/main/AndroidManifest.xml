@@ -59,7 +59,7 @@
              the caller and never logs the session. -->
         <activity
             android:name=".widget.WidgetConfigActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|locale|layoutDirection"
             android:exported="true"
             android:label="@string/widget_config_title">
             <intent-filter>
@@ -92,7 +92,7 @@
         <!-- #59 watchlist widget connect screen (exported for the launcher). -->
         <activity
             android:name=".widget.WatchlistWidgetConfigActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|locale|layoutDirection"
             android:exported="true"
             android:label="@string/widget_watchlist_config_title">
             <intent-filter>

@@ -110,6 +110,7 @@ object WatchlistWidgetRenderer {
     ): String {
         val age = WidgetFormat.ageText(
             widgetSnapshot.fetchedAt, System.currentTimeMillis())
+            .ifEmpty { context.getString(R.string.widget_unknown_time) }
         return context.getString(
             if (widgetSnapshot.attemptFailed) R.string.widget_asof_stale
             else R.string.widget_asof,
@@ -157,8 +158,12 @@ object WatchlistWidgetRenderer {
                 else R.color.widget_text_muted))
         views.setContentDescription(
             R.id.widget_watchlist_root,
-            context.getString(
-                R.string.widget_a11y_watchlist, payload.rows.size, freshness))
+            if (payload.rows.size == 1) {
+                context.getString(R.string.widget_a11y_watchlist_one, freshness)
+            } else {
+                context.getString(
+                    R.string.widget_a11y_watchlist, payload.rows.size, freshness)
+            })
     }
 
     private fun refreshPending(context: Context, appWidgetId: Int): PendingIntent {

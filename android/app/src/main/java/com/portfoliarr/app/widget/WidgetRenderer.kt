@@ -124,6 +124,7 @@ object WidgetRenderer {
     ): String {
         val age = WidgetFormat.ageText(
             widgetSnapshot.fetchedAt, System.currentTimeMillis())
+            .ifEmpty { context.getString(R.string.widget_unknown_time) }
         return context.getString(
             if (stale) R.string.widget_asof_stale else R.string.widget_asof, age)
     }
@@ -260,15 +261,15 @@ object WidgetRenderer {
             views.setTextColor(
                 R.id.widget_asof,
                 ContextCompat.getColor(context, R.color.widget_stale))
+            // Describe what is on screen only: the root tap opens the app,
+            // so a "tap refresh" instruction here would be wrong.
             views.setContentDescription(
                 R.id.widget_root,
-                unavailable + ". " + freshness + ". " +
-                    context.getString(R.string.widget_error))
+                context.getString(
+                    R.string.widget_a11y_unavailable, unavailable, freshness))
         } else {
             views.setViewVisibility(R.id.widget_asof, View.GONE)
-            views.setContentDescription(
-                R.id.widget_root,
-                unavailable + ". " + context.getString(R.string.widget_error))
+            views.setContentDescription(R.id.widget_root, unavailable)
         }
     }
 
