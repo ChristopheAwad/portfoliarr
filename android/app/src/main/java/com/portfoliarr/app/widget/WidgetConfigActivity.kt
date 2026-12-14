@@ -205,6 +205,12 @@ class WidgetConfigActivity : AppCompatActivity() {
                     if (!isFinishing && !isDestroyed) {
                         // The system does NOT call onUpdate after a config
                         // screen closes; the first paint must be asked for.
+                        // Paint the cleared cache immediately as well: an
+                        // already-running refresh is coalesced by KEEP, and
+                        // its finally only renders the ids it captured, so
+                        // without this the new widget could sit on its
+                        // initial layout until the next periodic pass.
+                        WidgetRenderer.render(this, appWidgetId)
                         PortfolioWidgetProvider.refreshNow(this)
                         val result = Intent().putExtra(
                             AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)

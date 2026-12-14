@@ -11,7 +11,6 @@ import androidx.core.content.ContextCompat
 import com.portfoliarr.app.MainActivity
 import com.portfoliarr.app.R
 import com.portfoliarr.app.StartGate
-import org.json.JSONObject
 
 /**
  * Paints the watchlist widget's main RemoteViews (#59).
@@ -102,9 +101,10 @@ object WatchlistWidgetRenderer {
         appWidgetId: Int,
         payloadJson: String,
     ) {
-        val json = JSONObject(payloadJson)
-        val symbols = json.optJSONArray("symbols")
-        if (symbols == null || symbols.length() == 0) {
+        // Same parser the worker validation uses: one source of truth, so a
+        // legacy malformed cache can never paint list chrome with no rows.
+        val payload = WatchlistPayload.parse(payloadJson)
+        if (payload == null || payload.rows.isEmpty()) {
             showMessage(context, views,
                 context.getString(R.string.widget_watchlist_empty))
             return

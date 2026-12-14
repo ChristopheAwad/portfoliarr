@@ -92,4 +92,5 @@
     <string name="widget_watchlist_config_retry">Retry</string>
     <string name="widget_watchlist_config_loading">Connecting...</string>
     <string name="widget_watchlist_config_open_app">Open Portfoliarr</string>
+    <string name="widget_watchlist_more">and %1$d more</string>
 </resources>

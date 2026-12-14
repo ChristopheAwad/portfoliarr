@@ -135,6 +135,14 @@ class WatchlistPayloadTest {
     }
 
     @Test
+    fun emptySymbolsAreSkippedNotPaintedBlank() {
+        val parsed = WatchlistPayload.parse(
+            """{"symbols":["","AAA",""],"quotes":[],"truncated_count":0}""")
+        assertNotNull(parsed)
+        assertEquals(listOf("AAA"), parsed!!.rows.map { it.symbol })
+    }
+
+    @Test
     fun missingQuotesStillYieldsNullsRows() {
         val parsed = WatchlistPayload.parse("""{"symbols":["AAA","BBB"],"truncated_count":2}""")
         assertNotNull(parsed)

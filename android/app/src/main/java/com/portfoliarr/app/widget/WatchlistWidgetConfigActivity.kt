@@ -129,6 +129,10 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
                     if (!isFinishing && !isDestroyed) {
                         // The system does NOT call onUpdate after a config
                         // screen closes; the first paint must be asked for.
+                        // Paint the cleared cache now too: a coalesced KEEP
+                        // refresh that already started only renders the ids
+                        // it captured, so this closes the new-widget gap.
+                        WatchlistWidgetRenderer.render(this, appWidgetId)
                         WatchlistWidgetProvider.refreshNow(this)
                         val result = Intent().putExtra(
                             AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)

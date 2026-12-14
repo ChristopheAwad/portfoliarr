@@ -228,9 +228,12 @@ class WidgetStore internal constructor(private val kv: KeyValueStore) {
             val removes = HashSet<String>()
             for (storedKey in kv.keys()) {
                 if (!storedKey.endsWith(suffix)) continue
-                val value = kv.getString(storedKey) ?: continue
                 val prefix = storedKey.substring(
                     0, storedKey.length - suffix.length)
+                // Only THIS widget's own keys migrate; an unrelated key that
+                // merely ends in "_\d" must never follow.
+                if (prefix !in KEYS) continue
+                val value = kv.getString(storedKey) ?: continue
                 puts["${prefix}_$newId"] = value
                 removes.add(storedKey)
             }

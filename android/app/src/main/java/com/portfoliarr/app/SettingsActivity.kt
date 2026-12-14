@@ -51,6 +51,13 @@ class SettingsActivity : AppCompatActivity() {
         saveButton.setOnClickListener {
             val url = urlInput.text.toString().trim()
 
+            if (url.isEmpty()) {
+                Toast.makeText(
+                    this, "Enter your server address first.", Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
+
             if (!ServerUrl.isAllowedServerUrl(url)) {
                 Toast.makeText(
                     this, R.string.server_url_invalid_private_http, Toast.LENGTH_SHORT

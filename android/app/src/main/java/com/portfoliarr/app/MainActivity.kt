@@ -676,7 +676,9 @@ class MainActivity : AppCompatActivity() {
         // against the already-saved origin, so it carries no private-host
         // restriction. POINTING the app at a new server is the stricter
         // ServerUrl.isAllowedServerUrl, used where a server URL is saved
-        // (SettingsActivity) and at the cold-start gate in onCreate.
+        // (SettingsActivity). The cold-start gate in onCreate deliberately
+        // uses THIS page check, so an origin saved before the rule existed
+        // keeps working after an upgrade.
         fun isAllowedUrl(url: String): Boolean = ServerUrl.isAllowedPageUrl(url)
     }
 

@@ -208,6 +208,19 @@ class WidgetStoreTest {
     }
 
     @Test
+    fun migrateWidgetIdIgnoresUnrelatedKeysWithTheSameSuffix() {
+        val (kv, store) = storeWith()
+        store.saveConfig(5, "tok-a", 11, "Main", originA)
+        kv.transact(mapOf("unrelated_5" to "keep"), emptySet())
+
+        store.migrateWidgetId(5, 6)
+
+        assertEquals("keep", kv.getString("unrelated_5"))
+        assertEquals(null, kv.getString("unrelated_6"))
+        assertEquals("tok-a", store.snapshot(6).token)
+    }
+
+    @Test
     fun removeDeletesEveryKeyForTheId() {
         val (store, _) = configured()
         store.remove(7)

@@ -44,6 +44,9 @@ object WatchlistPayload {
         val symbols = ArrayList<String>(symbolsArray.length())
         for (i in 0 until symbolsArray.length()) {
             val symbol = symbolsArray.opt(i) as? String ?: return null
+            // An empty symbol would paint a blank row; the old factory
+            // dropped those, so keep the same visible behavior.
+            if (symbol.isEmpty()) continue
             symbols.add(symbol)
         }
 

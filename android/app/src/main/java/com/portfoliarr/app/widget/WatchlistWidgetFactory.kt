@@ -60,7 +60,9 @@ class WatchlistWidgetFactory(
 
         if (position == current.rows.size && current.truncatedCount > 0) {
             views.setTextViewText(
-                R.id.watchlist_item_symbol, "...and ${current.truncatedCount} more")
+                R.id.watchlist_item_symbol,
+                context.getString(
+                    R.string.widget_watchlist_more, current.truncatedCount))
             views.setTextViewText(R.id.watchlist_item_price, "")
             views.setTextViewText(R.id.watchlist_item_change, "")
             views.setTextColor(
