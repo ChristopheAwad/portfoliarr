@@ -2262,7 +2262,8 @@ input[type="date"]::-moz-placeholder {
     word-break: break-all;
 }
 
-.import-summary {
+.import-summary,
+.import-financial-summary {
     font-weight: 600;
     color: var(--text-secondary);
 }

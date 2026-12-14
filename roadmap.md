@@ -804,6 +804,20 @@ placeholder/hint copy and stale-preview guards across format changes.
 
 ---
 
+### 68. Import Preview Financial Summary
+Show a CAD cost basis summary in the ledger import preview for all valid
+rows the Import button will write, including possible duplicates. Each row
+converts at its stored transaction-date FX rate, matching the dashboard
+cost basis; invalid and skipped rows are excluded. If any valid row has no
+honest CAD conversion, show `—` with the count instead of a partial total.
+
+**Effort:** 1 day
+**Files:** `app.py`, `static/js/ledger.js`, `static/style.css`, `tests/test_import_financial_summary.py`
+**Depends on:** #31 (shipped)
+**Status:** in progress
+
+---
+
 ### 9. Dashboard Period Return Readout
 Add a quiet, period-aware return directly above the dashboard chart while
 keeping the header's live `Today` and cost-based `Total` facts unchanged. Use
@@ -1063,6 +1077,7 @@ Tier 2.5:
   60. Android Launcher Icon Port ─────── depends on #25 (shipped)
   66. Latest Buy Date on the Ledger ──── independent
   67. WS Import Format ───────────────── depends on #31 (shipped)
+  68. Import Preview Financial Summary ── depends on #31 (shipped)
 
 Tier 3 (all independent):
   11. Search Caching ──────────────────┐
@@ -1132,6 +1147,7 @@ For maximum compounding value:
 65. **Local performance telemetry** → measure waits and failures on an opted-in installation
 66. **Latest Buy Date on the Ledger** → the newest recorded buy across the active portfolio, shown quietly above the table
 67. **WS Import Format** → paste Wealthsimple sentences; the resolver maps the bare ticker to one Yahoo listing from the fund name
+68. **Import Preview Financial Summary** → the preview shows the CAD cost basis the valid rows add before anything is imported
 47. **Database Backup and Restore** → a copy of the whole ledger you can put back
 11. **Search Caching** → resilience
 12. **Stats Caching** → performance

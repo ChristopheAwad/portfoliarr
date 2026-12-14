@@ -1819,9 +1819,15 @@ importCloseBtn.addEventListener("click", () => {
 // Render the report area from a payload: a counts line, then one line per
 // row — valid rows with their normalized facts, broken rows in red with
 // the backend's reason (including its line number, so the user can find
-// the bad line in their paste). createElement + textContent throughout:
-// the paste is USER input and this report renders it back — innerHTML
-// would turn a crafted line into executable markup.
+// the bad line in their paste). Preview payloads also carry
+// cost_basis_added (CAD cost basis added by all valid rows, or null when
+// any valid row lacks a CAD conversion) and cost_basis_unavailable_count:
+// that summary line appears only when the key is present and there is
+// at least one valid row, so commit receipts stay unchanged. The exact
+// "key in payload" guard matters: 0 and null are both valid values.
+// createElement + textContent throughout: the paste is USER input and
+// this report renders it back — innerHTML would turn a crafted line into
+// executable markup.
 // summaryText overrides the default "N valid, M invalid" line — the
 // commit path uses it for a post-import receipt instead.
 function renderImportReport(payload, summaryText) {
@@ -1841,6 +1847,22 @@ function renderImportReport(payload, summaryText) {
         `${payload.valid_count} valid, ${payload.invalid_count} invalid` +
         skippedText;
     importReportEl.append(summary);
+
+    if ("cost_basis_added" in payload && payload.valid_count > 0) {
+        const costLine = document.createElement("p");
+        costLine.className = "import-financial-summary";
+        if (typeof payload.cost_basis_added === "number") {
+            costLine.textContent =
+                `Cost basis added: ` +
+                `${formatNumber(payload.cost_basis_added)} CAD`;
+        } else {
+            const missing = payload.cost_basis_unavailable_count || 0;
+            costLine.textContent =
+                `Cost basis added: — (${missing} valid ` +
+                `row${missing === 1 ? "" : "s"} cannot be converted to CAD)`;
+        }
+        importReportEl.append(costLine);
+    }
 
     // #31: the possible-duplicate count line, bold red. `|| 0` guards the
     // commit path's partial-failure payload, which has no count key.
