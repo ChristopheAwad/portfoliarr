@@ -1238,9 +1238,10 @@ def test_resolve_ws_ticker_queries_ticker_with_limit_ten(fake_yf):
     assert ("search", "CAGE", 10) in fake_yf.calls
 
 
-def test_resolve_ws_ticker_rejects_empty_source_without_search(fake_yf):
+@pytest.mark.parametrize("source", ["", "   ", None, 0, b"CAGE"])
+def test_resolve_ws_ticker_rejects_empty_source_without_search(fake_yf, source):
     with pytest.raises(ValueError):
-        market_data.resolve_ws_ticker("   ", "Fund")
+        market_data.resolve_ws_ticker(source, "Fund")
     assert not any(call[0] == "search" for call in fake_yf.calls)
 
 

@@ -437,6 +437,20 @@ def test_repeated_failing_pair_resolves_once_per_request(
     assert fake_resolver["calls"] == [("BROKEN", "Missing Fund")]
 
 
+def test_empty_value_error_uses_fixed_message(monkeypatch):
+    def fail_resolution(source, fund_name):
+        raise ValueError("")
+
+    monkeypatch.setattr(app_module, "resolve_ws_ticker", fail_resolution)
+    rows = [{
+        "line": 1, "ticker": "CAGE", "error": None, "_ws_fund_name": FUND,
+    }]
+    failed = app_module._resolve_ws_rows(rows)
+    assert failed == {1}
+    assert "could not resolve WS ticker CAGE" in rows[0]["error"]
+    assert "_ws_fund_name" not in rows[0]
+
+
 def test_unexpected_resolver_error_uses_fixed_message(
         client, fake_resolver, caplog):
     fake_resolver["results"][("CAGE", FUND)] = RuntimeError(
