@@ -35,8 +35,9 @@ FBTC_LINE = (
 )
 FBTC_PARTS = ("Fidelity Advantage Bitcoin ETF", "Series L")
 
-LEDGER_JS = Path("static/js/ledger.js").read_text()
-STYLE_CSS = Path("static/style.css").read_text()
+ROOT = Path(__file__).resolve().parent.parent
+LEDGER_JS = (ROOT / "static" / "js" / "ledger.js").read_text()
+STYLE_CSS = (ROOT / "static" / "style.css").read_text()
 
 
 def make_quote(symbol, currency="USD"):
@@ -125,6 +126,14 @@ def test_helper_rejects_unsupported_or_missing_currency():
          "error": None, "skipped": False},
     ]
     assert app_module._import_cost_basis_summary(rows) == (None, 2)
+
+
+def test_helper_treats_overflow_as_unavailable():
+    rows = [
+        make_row(price=10.0, qty=2.0),
+        make_row(price=1e308, qty=1e308, currency="CAD", fx_rate=1.0),
+    ]
+    assert app_module._import_cost_basis_summary(rows) == (None, 1)
 
 
 # ── Preview route ─────────────────────────────────────────────────────

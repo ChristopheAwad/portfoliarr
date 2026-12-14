@@ -5632,7 +5632,12 @@ def _import_cost_basis_summary(rows):
                 or not _usable_fx_rate(rate)):
             unavailable_count += 1
             continue
-        total += row["price"] * row["qty"] * rate
+        product = row["price"] * row["qty"] * rate
+        new_total = total + product
+        if not math.isfinite(product) or not math.isfinite(new_total):
+            unavailable_count += 1
+            continue
+        total = new_total
     if unavailable_count:
         return None, unavailable_count
     return total, 0
