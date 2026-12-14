@@ -10,14 +10,16 @@
 #   * POST /api/widget/tokens with {"scope":"watchlist"} mints a watchlist
 #     token; a portfolio token is unchanged apart from a scope label;
 #   * GET /api/widget/watchlist accepts exactly one Authorization: Bearer
-#     watchlist token and serves the token owner's watchlist, in the same
-#     {symbols, quotes} shape as the session /api/watchlist route;
+#     watchlist token and serves the token owner's watchlist — capped at
+#     200 symbols with truncated_count, and quotes carry no names (a
+#     deliberate divergence from the session /api/watchlist route);
 #   * each bearer route accepts only its own scope; revoking a token,
 #     deleting its owner, or (for a portfolio token) deleting its portfolio
 #     makes the route answer 401.
 
 import hashlib
 import json
+import logging
 import sqlite3
 from pathlib import Path
 
@@ -87,6 +89,101 @@ def test_old_table_migrates_to_portfolio_scope(fresh_db):
             "SELECT scope, portfolio_id, token_hash FROM widget_tokens"
         ).fetchone()
     assert row == ("portfolio", 1, "legacyhash")
+
+
+def _table_sql(fresh_db):
+    with sqlite3.connect(fresh_db) as conn:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master"
+            " WHERE type = 'table' AND name = 'widget_tokens'").fetchone()
+    return (row[0] or "") if row else ""
+
+
+def _install_table_without_check(fresh_db):
+    """Replace widget_tokens with the pre-CHECK schema (scope present,
+    portfolio_id nullable, but no scope/pid CHECK) — the shape a database
+    written before the CHECK constraint exists in."""
+    with sqlite3.connect(fresh_db) as conn:
+        conn.execute("DROP TABLE widget_tokens")
+        conn.execute("""CREATE TABLE widget_tokens (
+            id           INTEGER PRIMARY KEY,
+            user_id      INTEGER NOT NULL REFERENCES users(id),
+            portfolio_id INTEGER REFERENCES portfolios(id),
+            scope        TEXT NOT NULL DEFAULT 'portfolio',
+            token_hash   TEXT NOT NULL UNIQUE,
+            created_at   TEXT NOT NULL,
+            last_used_at TEXT)""")
+
+
+def test_fresh_table_has_scope_check_constraint(fresh_db):
+    sql = _table_sql(fresh_db).upper()
+    assert "CHECK_SCOPE_PID" in sql
+    assert "CHECK" in sql
+
+
+def test_table_without_check_rebuilds_preserving_watchlist_row(fresh_db):
+    seed_user("tester")  # user 1 + Main portfolio 1, so the FKs hold
+    _install_table_without_check(fresh_db)
+    with sqlite3.connect(fresh_db) as conn:
+        conn.execute(
+            "INSERT INTO widget_tokens VALUES"
+            " (10, 1, NULL, 'watchlist', 'wlhash', '2026-01-01T00:00:00+00:00', NULL),"
+            " (11, 1, 1, 'portfolio', 'pfhash', '2026-01-01T00:00:00+00:00', NULL)")
+    db.init()
+    assert "CHECK_SCOPE_PID" in _table_sql(fresh_db).upper()
+    with sqlite3.connect(fresh_db) as conn:
+        rows = conn.execute(
+            "SELECT id, scope, portfolio_id, token_hash FROM widget_tokens"
+            " ORDER BY id").fetchall()
+    assert rows == [(10, "watchlist", None, "wlhash"),
+                    (11, "portfolio", 1, "pfhash")]
+
+
+def test_migration_drops_orphan_and_invalid_rows(fresh_db, caplog):
+    seed_user("tester")
+    bob_id = seed_user("bob")
+    bob_pid = db.get_portfolios(bob_id)[0]["id"]
+    _install_table_without_check(fresh_db)
+    # Raw sqlite3.connect has FK enforcement OFF, so orphan rows can be
+    # planted exactly as a hand-edited/corrupt database would hold them.
+    with sqlite3.connect(fresh_db) as conn:
+        conn.execute("INSERT INTO widget_tokens VALUES"
+                     " (1, 1, 1, 'portfolio', 'goodpf', '2026-01-01T00:00:00+00:00', NULL),"
+                     " (2, 1, NULL, 'watchlist', 'goodwl', '2026-01-01T00:00:00+00:00', NULL),"
+                     " (3, 999, 1, 'portfolio', 'nouser', '2026-01-01T00:00:00+00:00', NULL),"
+                     f" (4, 1, {bob_pid}, 'portfolio', 'crosspf', '2026-01-01T00:00:00+00:00', NULL),"
+                     " (5, 1, 1, 'watchlist', 'badwl', '2026-01-01T00:00:00+00:00', NULL),"
+                     " (6, 1, NULL, 'portfolio', 'badpf', '2026-01-01T00:00:00+00:00', NULL)")
+    with caplog.at_level(logging.WARNING, logger="db"):
+        db.init()
+    with sqlite3.connect(fresh_db) as conn:
+        kept = {row[0] for row in conn.execute(
+            "SELECT token_hash FROM widget_tokens")}
+    assert kept == {"goodpf", "goodwl"}
+    assert any("widget_tokens_migration_dropped" in r.getMessage()
+               and "dropped=4" in r.getMessage() for r in caplog.records)
+
+
+def test_migration_tolerates_leftover_shadow_table(fresh_db):
+    seed_user("tester")
+    _install_table_without_check(fresh_db)
+    with sqlite3.connect(fresh_db) as conn:
+        conn.execute(
+            "INSERT INTO widget_tokens VALUES"
+            " (1, 1, NULL, 'watchlist', 'wlhash', '2026-01-01T00:00:00+00:00', NULL)")
+        conn.execute("CREATE TABLE widget_tokens_scoped (junk TEXT)")
+        conn.execute("INSERT INTO widget_tokens_scoped VALUES ('leftover')")
+    db.init()  # drops the bogus shadow first, then rebuilds cleanly
+    with sqlite3.connect(fresh_db) as conn:
+        rows = conn.execute(
+            "SELECT scope, token_hash FROM widget_tokens").fetchall()
+        shadow = conn.execute(
+            "SELECT name FROM sqlite_master"
+            " WHERE type = 'table' AND name = 'widget_tokens_scoped'"
+        ).fetchall()
+    assert rows == [("watchlist", "wlhash")]
+    assert shadow == []
+    assert "CHECK_SCOPE_PID" in _table_sql(fresh_db).upper()
 
 
 # ── Token creation ───────────────────────────────────────────────────────
@@ -167,7 +264,11 @@ def test_watchlist_bearer_returns_symbols_and_quotes(client, fake_market):
     assert set(quotes) == {"AAPL", "SHOP.TO"}
     assert quotes["AAPL"]["price"] == 105.0
     assert quotes["AAPL"]["currency"] == "USD"
-    assert quotes["AAPL"]["name"] == "Apple Inc."
+    # Widget quotes deliberately carry NO company name (the session
+    # /api/watchlist route is the one that serves names; its name assert
+    # lives in test_routes.py).
+    assert all("name" not in q for q in body["quotes"])
+    assert body["truncated_count"] == 0
     assert quotes["AAPL"]["change"] == pytest.approx(5.0)
     assert quotes["AAPL"]["change_pct"] == pytest.approx(5.0)
 
@@ -176,7 +277,8 @@ def test_watchlist_bearer_empty_is_200(client, fake_market):
     token = create_watchlist_token(client).get_json()["token"]
     res = client.get("/api/widget/watchlist", headers=auth(token))
     assert res.status_code == 200
-    assert res.get_json() == {"symbols": [], "quotes": []}
+    assert res.get_json() == {
+        "symbols": [], "quotes": [], "truncated_count": 0}
 
 
 def test_watchlist_bearer_omits_failed_symbols(client, fake_market):
@@ -264,6 +366,91 @@ def test_watchlist_token_cannot_access_session_watchlist(client, fake_market):
     token = create_watchlist_token(client).get_json()["token"]
     anon = app.test_client()
     assert anon.get("/api/watchlist", headers=auth(token)).status_code == 401
+
+
+# ── Widget cap: 200 symbols, truncated_count, no names ───────────────────
+
+def _seed_watchlist(fake_market, count):
+    symbols = [f"S{i:03d}" for i in range(count)]
+    for symbol in symbols:
+        db.add_symbol(symbol, CLIENT_USER_ID)
+        fake_market.quotes[symbol] = make_quote(symbol, 10.0, 9.0, "CAD")
+        fake_market.names[symbol] = f"Name {symbol}"
+    return symbols
+
+
+def test_watchlist_bearer_truncates_at_200(client, fake_market):
+    symbols = _seed_watchlist(fake_market, 201)
+    token = create_watchlist_token(client).get_json()["token"]
+    body = client.get(
+        "/api/widget/watchlist", headers=auth(token)).get_json()
+    assert body["truncated_count"] == 1
+    assert len(body["symbols"]) == 200
+    assert body["symbols"] == symbols[:200]
+    quoted = {q["symbol"] for q in body["quotes"]}
+    assert quoted <= set(body["symbols"])
+    assert all("name" not in q for q in body["quotes"])
+
+
+def test_watchlist_bearer_exactly_200_not_truncated(client, fake_market):
+    _seed_watchlist(fake_market, 200)
+    token = create_watchlist_token(client).get_json()["token"]
+    body = client.get(
+        "/api/widget/watchlist", headers=auth(token)).get_json()
+    assert body["truncated_count"] == 0
+    assert len(body["symbols"]) == 200
+    assert len(body["quotes"]) == 200
+
+
+def test_watchlist_create_with_replace_at_cap(client):
+    first_id = None
+    for i in range(20):
+        token_id = db.create_widget_token(
+            CLIENT_USER_ID, main_portfolio_id(),
+            token_hash(f"seed-wl-{i}"), "2026-01-01T00:00:00+00:00")
+        if first_id is None:
+            first_id = token_id
+    res = client.post("/api/widget/tokens", json={
+        "scope": "watchlist", "replace_token_id": first_id})
+    assert res.status_code == 201
+    assert res.get_json()["scope"] == "watchlist"
+    listed = client.get("/api/widget/tokens").get_json()
+    assert len(listed) == 20
+    assert first_id not in {item["id"] for item in listed}
+
+
+def test_watchlist_create_rejects_invalid_replace_token_id(client):
+    res = client.post("/api/widget/tokens", json={
+        "scope": "watchlist", "replace_token_id": 0})
+    assert res.status_code == 400
+    assert res.get_json() == {
+        "error": "replace_token_id must be a positive integer"}
+
+
+def test_watchlist_create_at_cap_is_409(client):
+    for i in range(20):
+        db.create_widget_token(
+            CLIENT_USER_ID, main_portfolio_id(),
+            token_hash(f"seed-wlcap-{i}"), "2026-01-01T00:00:00+00:00")
+    res = create_watchlist_token(client)
+    assert res.status_code == 409
+    assert res.headers.get("Cache-Control") == "no-store"
+
+
+def test_watchlist_post_origin_mismatch_is_403(client):
+    res = client.post("/api/widget/tokens", json={"scope": "watchlist"},
+                      headers={"Origin": "http://evil.example"})
+    assert res.status_code == 403
+    assert res.get_json() == {"error": "forbidden origin"}
+
+
+def test_watchlist_bearer_no_store_and_origin_exempt(client, fake_market):
+    token = create_watchlist_token(client).get_json()["token"]
+    res = client.get("/api/widget/watchlist",
+                     headers={**auth(token),
+                              "Origin": "http://evil.example"})
+    assert res.status_code == 200
+    assert res.headers.get("Cache-Control") == "no-store"
 
 
 # ── Preferences UI source pins ───────────────────────────────────────────

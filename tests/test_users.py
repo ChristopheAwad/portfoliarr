@@ -103,6 +103,33 @@ def test_set_password_and_bump_cas_refuses_stale_version(fresh_db):
     assert db.get_user(uid)["password_version"] == 2
 
 
+def test_set_password_and_bump_deletes_widget_tokens(fresh_db):
+    """A successful password change revokes every widget token the user
+    minted — a credential issued under the old password must not outlive
+    the change that was meant to lock someone out."""
+    uid = seed_user("amy")
+    pid = db.get_portfolios(uid)[0]["id"]
+    db.create_widget_token(uid, pid, "token-hash-1",
+                           "2026-01-01T00:00:00+00:00")
+    assert db.get_widget_token("token-hash-1") is not None
+    assert db.set_password_and_bump(
+        uid, generate_password_hash("new-key-9")) == "ok"
+    assert db.get_widget_token("token-hash-1") is None
+
+
+def test_set_password_and_bump_stale_cas_keeps_widget_tokens(fresh_db):
+    """A stale compare-and-swap changed NO password, so it must not
+    revoke tokens either — only a real change sweeps them."""
+    uid = seed_user("amy")
+    pid = db.get_portfolios(uid)[0]["id"]
+    db.create_widget_token(uid, pid, "token-hash-1",
+                           "2026-01-01T00:00:00+00:00")
+    stale = db.set_password_and_bump(
+        uid, generate_password_hash("new-key-9"), expected_version=999)
+    assert stale == "stale"
+    assert db.get_widget_token("token-hash-1") is not None
+
+
 def test_create_first_user_only_once_between_races(fresh_db):
     created = db.create_first_user("owner", "hash")
     assert created[0] == 1
