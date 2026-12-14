@@ -5,8 +5,10 @@ import android.appwidget.AppWidgetManager
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -35,6 +37,13 @@ import java.io.IOException
  * backing out cancels the widget placement), then RESULT_OK with the
  * launcher's appWidgetId once a token is stored. That contract is what
  * makes the launcher actually place the widget.
+ *
+ * While a list load or a token mint is in flight the screen is "busy": a
+ * progress bar spins and the actions are disabled rather than looking
+ * tappable-but-dead. When the screen is blocked (no server / no session)
+ * the Open-App button no longer finishes this screen: it suspends onto
+ * the main app without cancelling the placement, and returning re-runs
+ * the gate — the user may just have set the server or signed in.
  */
 class WidgetConfigActivity : AppCompatActivity() {
 
@@ -43,7 +52,22 @@ class WidgetConfigActivity : AppCompatActivity() {
     private var cookieHeader: String? = null
     private var portfolios: List<WidgetApi.PortfolioRef> = emptyList()
 
+    // Survives process death (rotation is handled by the manifest's
+    // configChanges, so in-flight threads are simply re-derived by the
+    // initial path on recreation rather than preserved).
+    private var selectedIndex = 0
+    private var busy = false
+    private var blocked = false
+    private var blockedMessageRes = R.string.widget_config_no_session
+
+    // Set only by the Open-App button: the first onResume (right after
+    // onCreate) is a no-op, a later one after a trip into the app while
+    // blocked re-runs the init path.
+    private var resumedOnce = false
+
     private lateinit var status: TextView
+    private lateinit var progress: ProgressBar
+    private lateinit var portfolioLabel: TextView
     private lateinit var spinner: Spinner
     private lateinit var connect: Button
     private lateinit var retry: Button
@@ -65,23 +89,86 @@ class WidgetConfigActivity : AppCompatActivity() {
 
         setContentView(R.layout.activity_widget_config)
         status = findViewById(R.id.config_status)
+        progress = findViewById(R.id.config_progress)
+        portfolioLabel = findViewById(R.id.config_portfolio_label)
         spinner = findViewById(R.id.config_portfolio)
         connect = findViewById(R.id.config_connect)
         retry = findViewById(R.id.config_retry)
         openApp = findViewById(R.id.config_open_app)
 
+        spinner.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long,
+                ) {
+                    selectedIndex = position
+                    describeSelectedPortfolio(position)
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {
+                    // No selection to describe; the next load restores one.
+                }
+            }
+
         connect.setOnClickListener { connectWidget() }
         retry.setOnClickListener { loadPortfolios() }
         openApp.setOnClickListener {
+            // Suspend onto the app instead of finishing: backing out here
+            // would cancel the widget placement the user is trying to fix.
+            resumedOnce = true
             startActivity(Intent(this, MainActivity::class.java))
-            finish()
         }
 
+        savedInstanceState?.let { saved ->
+            selectedIndex = saved.getInt(KEY_SELECTED_INDEX, 0)
+            busy = saved.getBoolean(KEY_BUSY, false)
+            blocked = saved.getBoolean(KEY_BLOCKED, false)
+            blockedMessageRes = saved.getInt(
+                KEY_BLOCKED_MESSAGE, R.string.widget_config_no_session)
+        }
+
+        if (initialize()) {
+            loadPortfolios()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // First resume (fresh create) is a no-op. After a trip into the
+        // app from a blocked state, re-read the server/session the user
+        // may just have fixed: success clears the blocked UI and lists
+        // portfolios, failure shows the blocked state again.
+        if (resumedOnce && blocked) {
+            resumedOnce = false
+            if (initialize()) {
+                loadPortfolios()
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_SELECTED_INDEX, selectedIndex)
+        outState.putBoolean(KEY_BUSY, busy)
+        outState.putBoolean(KEY_BLOCKED, blocked)
+        outState.putInt(KEY_BLOCKED_MESSAGE, blockedMessageRes)
+    }
+
+    /**
+     * The gate: re-read the saved server URL and session and validate them
+     * against each other before either is spent. On success the blocked
+     * state is cleared (progress/open-app hidden) and true is returned;
+     * on failure [showBlocked] paints the reason and false is returned.
+     */
+    private fun initialize(): Boolean {
         serverUrl = getSharedPreferences("portfoliarr", MODE_PRIVATE)
             .getString("server_url", null)
         if (serverUrl.isNullOrBlank() || !MainActivity.isAllowedUrl(serverUrl!!)) {
             showBlocked(R.string.widget_config_no_server)
-            return
+            return false
         }
 
         // The saved session only counts for the server it was saved
@@ -90,43 +177,83 @@ class WidgetConfigActivity : AppCompatActivity() {
         val secretStore = SecretStore(this)
         if (secretStore.secretOrigin() != StartGate.normalizeOrigin(serverUrl)) {
             showBlocked(R.string.widget_config_no_session)
-            return
+            return false
         }
         val sessionValue = secretStore.load()
         if (sessionValue.isNullOrBlank()) {
             showBlocked(R.string.widget_config_no_session)
-            return
+            return false
         }
         // The widget API needs a Cookie header, and the cookie's name is
         // the one constant the server and app already agree on.
         cookieHeader = "${CookieHeader.SESSION_COOKIE_NAME}=$sessionValue"
 
-        loadPortfolios()
+        blocked = false
+        busy = false
+        progress.visibility = View.GONE
+        openApp.visibility = View.GONE
+        return true
     }
 
     private fun showBlocked(messageRes: Int) {
+        blocked = true
+        blockedMessageRes = messageRes
+        busy = false
+        progress.visibility = View.GONE
         status.setText(messageRes)
+        portfolioLabel.visibility = View.GONE
         spinner.visibility = View.GONE
         connect.visibility = View.GONE
+        connect.isEnabled = false
         retry.visibility = View.GONE
+        retry.isEnabled = false
         openApp.visibility = View.VISIBLE
+    }
+
+    /**
+     * The one busy switch for both async phases: progress shown, the
+     * phase's status text set, and every action disabled so a tap cannot
+     * start a second load/mint. The portfolio label is left unchanged.
+     * Clearing it re-enables the actions; each caller then paints the
+     * phase-specific outcome (retry/open-app visibility).
+     */
+    private fun setBusy(isBusy: Boolean, statusRes: Int? = null) {
+        busy = isBusy
+        progress.visibility = if (isBusy) View.VISIBLE else View.GONE
+        if (statusRes != null) {
+            status.setText(statusRes)
+        }
+        connect.isEnabled = !isBusy
+        retry.isEnabled = !isBusy
+        spinner.isEnabled = !isBusy
+    }
+
+    /** Announce the current pick to accessibility services, by name. */
+    private fun describeSelectedPortfolio(position: Int) {
+        val name = portfolios.getOrNull(position)?.name ?: return
+        spinner.contentDescription =
+            getString(R.string.widget_config_portfolio_selected, name)
     }
 
     private fun loadPortfolios() {
         val url = serverUrl ?: return
         val cookie = cookieHeader ?: return
         retry.visibility = View.GONE
-        connect.isEnabled = false
-        status.setText(R.string.widget_config_loading)
+        setBusy(true, R.string.widget_config_loading)
         Thread {
             try {
                 val loaded = WidgetApi.listPortfolios(url, cookie)
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     portfolios = loaded
+                    setBusy(false)
                     if (loaded.isEmpty()) {
-                        status.setText(R.string.widget_config_error)
+                        status.setText(R.string.widget_config_empty)
+                        portfolioLabel.visibility = View.GONE
+                        spinner.visibility = View.GONE
+                        connect.visibility = View.GONE
                         retry.visibility = View.VISIBLE
+                        openApp.visibility = View.VISIBLE
                         return@runOnUiThread
                     }
                     status.setText(R.string.widget_config_explainer)
@@ -138,9 +265,22 @@ class WidgetConfigActivity : AppCompatActivity() {
                         setDropDownViewResource(
                             android.R.layout.simple_spinner_dropdown_item)
                     }
+                    // Restore the pick the user (or a recreated screen)
+                    // had, coerced to whatever the list now holds, and
+                    // describe it immediately — the selection listener
+                    // alone may not fire when the restored index is the
+                    // adapter's initial one.
+                    val restored = selectedIndex.coerceIn(0, loaded.lastIndex)
+                    selectedIndex = restored
+                    spinner.setSelection(restored)
+                    describeSelectedPortfolio(restored)
+                    portfolioLabel.visibility = View.VISIBLE
                     spinner.visibility = View.VISIBLE
+                    spinner.isEnabled = !busy
                     connect.visibility = View.VISIBLE
                     connect.isEnabled = true
+                    retry.visibility = View.GONE
+                    openApp.visibility = View.GONE
                 }
             } catch (e: WidgetApi.UnauthorizedException) {
                 runOnUiThread {
@@ -151,15 +291,13 @@ class WidgetConfigActivity : AppCompatActivity() {
             } catch (e: IOException) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        status.setText(R.string.widget_config_error)
-                        retry.visibility = View.VISIBLE
+                        showLoadFailed()
                     }
                 }
             } catch (e: WidgetApi.ApiException) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        status.setText(R.string.widget_config_error)
-                        retry.visibility = View.VISIBLE
+                        showLoadFailed()
                     }
                 }
             } catch (e: Exception) {
@@ -167,12 +305,22 @@ class WidgetConfigActivity : AppCompatActivity() {
                 // parse) is a failure, not a crash.
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        status.setText(R.string.widget_config_error)
-                        retry.visibility = View.VISIBLE
+                        showLoadFailed()
                     }
                 }
             }
         }.start()
+    }
+
+    /** List-phase failure: retry is the way back; connect has nothing to mint yet. */
+    private fun showLoadFailed() {
+        setBusy(false)
+        status.setText(R.string.widget_config_error)
+        portfolioLabel.visibility = View.GONE
+        spinner.visibility = View.GONE
+        connect.visibility = View.GONE
+        retry.visibility = View.VISIBLE
+        openApp.visibility = View.VISIBLE
     }
 
     private fun connectWidget() {
@@ -180,14 +328,17 @@ class WidgetConfigActivity : AppCompatActivity() {
         val cookie = cookieHeader ?: return
         val index = spinner.selectedItemPosition
         if (index !in portfolios.indices) return
+        selectedIndex = index
         val portfolio = portfolios[index]
 
         // Replacing this widget's own previous token (if any) keeps the
         // server's per-user token cap from rejecting a reconnect.
         val replaceId = WidgetStore(this).tokenId(appWidgetId).takeIf { it > 0 }
 
-        connect.isEnabled = false
-        status.setText(R.string.widget_config_loading)
+        // Mint phase: spinner + connect stay on screen but disabled, and
+        // retry stays hidden — retry here would only re-list portfolios.
+        retry.visibility = View.GONE
+        setBusy(true, R.string.widget_connecting)
         Thread {
             try {
                 val created = WidgetApi.createToken(url, cookie, portfolio.id, replaceId)
@@ -227,33 +378,49 @@ class WidgetConfigActivity : AppCompatActivity() {
             } catch (e: IOException) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        status.setText(R.string.widget_config_error)
-                        connect.isEnabled = true
-                        retry.visibility = View.VISIBLE
+                        showConnectFailed(R.string.widget_config_error)
                     }
                 }
             } catch (e: WidgetApi.ApiException) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
                         if (e.code == 409) {
-                            status.setText(R.string.widget_token_limit_reached)
+                            showConnectFailed(R.string.widget_token_limit_reached)
                         } else {
-                            status.setText(R.string.widget_config_error)
+                            showConnectFailed(R.string.widget_config_error)
                         }
-                        connect.isEnabled = true
-                        retry.visibility = View.VISIBLE
                     }
                 }
             } catch (e: Exception) {
                 // Same fail-safe as the list load: report, never crash.
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        status.setText(R.string.widget_config_error)
-                        connect.isEnabled = true
-                        retry.visibility = View.VISIBLE
+                        showConnectFailed(R.string.widget_config_error)
                     }
                 }
             }
         }.start()
+    }
+
+    /**
+     * Mint-phase failure: the portfolio list is still valid, so spinner
+     * and connect come back enabled for another try and retry stays
+     * hidden (it only re-lists). Open-App is offered alongside because
+     * recovering from a token limit or a dead server starts in the app.
+     */
+    private fun showConnectFailed(messageRes: Int) {
+        setBusy(false)
+        status.setText(messageRes)
+        retry.visibility = View.GONE
+        connect.isEnabled = true
+        spinner.isEnabled = !busy
+        openApp.visibility = View.VISIBLE
+    }
+
+    private companion object {
+        const val KEY_SELECTED_INDEX = "selectedIndex"
+        const val KEY_BUSY = "busy"
+        const val KEY_BLOCKED = "blocked"
+        const val KEY_BLOCKED_MESSAGE = "blockedMessage"
     }
 }

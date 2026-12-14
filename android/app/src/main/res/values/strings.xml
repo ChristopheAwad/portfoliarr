@@ -55,28 +55,40 @@
     <string name="update_open_settings">Open settings</string>
 
     <!-- #51 home-screen widget. The labels mirror the dashboard strip's
-         "Today" and "Total" wording; messages cover the states the widget
+         "Day" and "Total" wording; messages cover the states the widget
          can show when it has no data. Creation is native: the connect
          screen talks to the server with the app's saved login. -->
     <string name="widget_label">Portfoliarr</string>
-    <string name="widget_description">Your portfolio total, today\'s change, and total return.</string>
+    <string name="widget_description">Your portfolio total, latest day change, and total return.</string>
     <string name="widget_refresh">Refresh</string>
     <string name="widget_asof">as of %1$s</string>
-    <string name="widget_today">Today</string>
+    <string name="widget_today">Day</string>
     <string name="widget_total">Total</string>
     <string name="widget_no_server">Open Portfoliarr and set your server first</string>
     <string name="widget_no_token">Tap to connect this widget</string>
     <string name="widget_prices_unavailable">Prices unavailable</string>
-    <string name="widget_error">Couldn\'t refresh. Tap to retry.</string>
+    <string name="widget_error">Couldn\'t refresh. Tap refresh.</string>
+    <string name="widget_asof_stale">stale %1$s</string>
+    <string name="widget_a11y_day_vs_prev">Day change vs previous close</string>
+    <string name="widget_a11y_portfolio">%1$s. %2$s %3$s. %4$s %5$s. %6$s</string>
+    <string name="widget_a11y_watchlist">Watchlist. %1$d symbols. %2$s</string>
+    <string name="widget_a11y_row">%1$s, %2$s, %3$s %4$s</string>
+    <string name="widget_a11y_row_unavailable">%1$s, price unavailable</string>
+    <string name="widget_a11y_up">up</string>
+    <string name="widget_a11y_down">down</string>
     <string name="widget_config_title">Connect widget</string>
     <string name="widget_config_explainer">Pick the portfolio this widget shows. The widget can only read totals; you can revoke it in Portfoliarr under Preferences.</string>
-    <string name="widget_config_connect">Connect</string>
-    <string name="widget_config_retry">Retry</string>
     <string name="widget_config_loading">Loading portfolios...</string>
     <string name="widget_config_no_server">Set your server in Portfoliarr first, then try again.</string>
     <string name="widget_config_no_session">Open Portfoliarr and sign in first, then try again.</string>
     <string name="widget_config_error">Could not reach the server.</string>
-    <string name="widget_config_open_app">Open Portfoliarr</string>
+    <string name="widget_action_connect">Connect</string>
+    <string name="widget_action_retry">Retry</string>
+    <string name="widget_action_open_app">Open Portfoliarr</string>
+    <string name="widget_connecting">Connecting...</string>
+    <string name="widget_config_pick_label">Portfolio</string>
+    <string name="widget_config_empty">No portfolios yet. Create one in Portfoliarr.</string>
+    <string name="widget_config_portfolio_selected">Portfolio: %1$s</string>
     <string name="widget_token_limit_reached">Widget limit reached. Revoke a widget in Preferences, then try again.</string>
     <string name="server_url_invalid_private_http">Use an https address, or an http address on your own network.</string>
     <string name="server_url_empty">Enter your server address first.</string>
@@ -84,14 +96,10 @@
     <!-- #59 watchlist widget. Same scoped-token model as #51, but the list is
          the signed-in person's watchlist: price and day change per symbol. -->
     <string name="widget_watchlist_label">Portfoliarr Watchlist</string>
-    <string name="widget_watchlist_description">Your watched tickers with price and today\'s change.</string>
+    <string name="widget_watchlist_description">Your watched tickers with price and latest day change.</string>
     <string name="widget_watchlist_title">Watchlist</string>
     <string name="widget_watchlist_empty">No symbols yet. Open Portfoliarr to add some.</string>
     <string name="widget_watchlist_config_title">Connect watchlist widget</string>
     <string name="widget_watchlist_config_explainer">This widget shows your watchlist. It can only read your watched tickers and their prices; you can revoke it in Portfoliarr under Preferences.</string>
-    <string name="widget_watchlist_config_connect">Connect</string>
-    <string name="widget_watchlist_config_retry">Retry</string>
-    <string name="widget_watchlist_config_loading">Connecting...</string>
-    <string name="widget_watchlist_config_open_app">Open Portfoliarr</string>
     <string name="widget_watchlist_more">...and %1$d more</string>
 </resources>

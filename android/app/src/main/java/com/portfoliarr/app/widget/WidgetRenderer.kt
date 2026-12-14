@@ -4,7 +4,7 @@ import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
-import android.util.TypedValue
+import android.content.res.Configuration
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.content.ContextCompat
@@ -15,13 +15,19 @@ import com.portfoliarr.app.StartGate
 /**
  * Paints one widget instance (#51).
  *
- * Two layouts: the 2x1 (value + day change) and the 4x1 (adds the portfolio
- * name, the fetch time, and total return). The wide/small decision comes
- * from the launcher's reported width. Every state degrades honestly:
- * "no server", "tap to connect", a placeholder while the first fetch is in
- * flight, "prices unavailable" when the stored snapshot is incomplete, and
- * the cached numbers tinted as stale when the last refresh failed. The view
- * set is limited to what RemoteViews can inflate.
+ * Three layouts by width bucket: SMALL (value + day change), MEDIUM (adds
+ * total return), and WIDE (adds the portfolio name). The bucket comes from
+ * the launcher's reported min/max widths and the current orientation via
+ * [WidgetFormat.effectiveWidthDp] / [WidgetFormat.layoutForWidth], and a
+ * painter must never touch a view id the chosen layout does not contain:
+ * `widget_name` exists only in WIDE and `widget_total` only in MEDIUM/WIDE.
+ * Every state degrades honestly: "no server", "tap to connect", a
+ * placeholder while the first fetch is in flight, "prices unavailable"
+ * when the stored snapshot is incomplete, and the cached numbers tinted
+ * as stale when the last refresh failed. The root carries a combined
+ * contentDescription so accessibility services read the whole widget in
+ * one pass instead of hunting single-line, truncated views. The view set
+ * is limited to what RemoteViews can inflate.
  */
 object WidgetRenderer {
 
@@ -49,32 +55,40 @@ object WidgetRenderer {
         val status = WidgetFormat.status(hasServer, hasToken, summary != null)
 
         val manager = AppWidgetManager.getInstance(context)
-        val widthDp = manager.getAppWidgetOptions(appWidgetId)
-            .getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH)
-        val wide = WidgetFormat.isWide(widthDp)
+        val options = manager.getAppWidgetOptions(appWidgetId)
+        val minWidthDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH)
+        val maxWidthDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH)
+        val portrait = context.resources.configuration.orientation ==
+            Configuration.ORIENTATION_PORTRAIT
+        val widthDp = WidgetFormat.effectiveWidthDp(minWidthDp, maxWidthDp, portrait)
+        val bucket = WidgetFormat.layoutForWidth(widthDp)
         val views = RemoteViews(
             context.packageName,
-            if (wide) R.layout.widget_wide else R.layout.widget_small,
+            when (bucket) {
+                WidgetLayout.SMALL -> R.layout.widget_small
+                WidgetLayout.MEDIUM -> R.layout.widget_medium
+                WidgetLayout.WIDE -> R.layout.widget_wide
+            },
         )
 
         when (status) {
             WidgetStatus.NO_SERVER -> showMessage(
-                context, views, wide, context.getString(R.string.widget_no_server))
+                context, views, bucket, context.getString(R.string.widget_no_server))
             WidgetStatus.NO_TOKEN -> showMessage(
-                context, views, wide, context.getString(R.string.widget_no_token))
+                context, views, bucket, context.getString(R.string.widget_no_token))
             WidgetStatus.NO_DATA -> if (payloadJson != null ||
                 widgetSnapshot.attemptFailed) {
                 // No complete snapshot: either a legacy/partial cache or a
                 // failed first refresh. Show the truth, not numbers.
-                showUnavailable(context, views, wide, widgetSnapshot)
+                showUnavailable(context, views, bucket, widgetSnapshot)
             } else {
-                showMessage(context, views, wide, "—")
+                showMessage(context, views, bucket, "—")
             }
             WidgetStatus.READY -> try {
-                showData(context, views, wide, widgetSnapshot, summary!!)
+                showData(context, views, bucket, widgetSnapshot, summary!!)
             } catch (e: Exception) {
                 // Painting must never crash the launcher.
-                showMessage(context, views, wide,
+                showMessage(context, views, bucket,
                     context.getString(R.string.widget_error))
             }
         }
@@ -82,8 +96,10 @@ object WidgetRenderer {
         views.setInt(
             R.id.widget_refresh, "setColorFilter",
             ContextCompat.getColor(context, R.color.widget_text_muted))
+        // The 18dp icon alone is too small to tap reliably, so the click
+        // target is its 48dp-wide container; the tint stays on the icon.
         views.setOnClickPendingIntent(
-            R.id.widget_refresh, refreshPending(context, appWidgetId))
+            R.id.widget_refresh_button, refreshPending(context, appWidgetId))
         // Tapping the body opens the app; when there is no usable token the
         // tap goes to the connect screen instead, which is the one action
         // that fixes the state.
@@ -96,27 +112,46 @@ object WidgetRenderer {
         manager.updateAppWidget(appWidgetId, views)
     }
 
+    /**
+     * Freshness label shared by the data and unavailable paints: a failed
+     * attempt reads "stale …", otherwise "as of …", over the humanised
+     * [WidgetFormat.ageText] (clock time today, "yesterday …" before that).
+     */
+    private fun freshnessText(
+        context: Context,
+        widgetSnapshot: WidgetStore.WidgetSnapshot,
+        stale: Boolean,
+    ): String {
+        val age = WidgetFormat.ageText(
+            widgetSnapshot.fetchedAt, System.currentTimeMillis())
+        return context.getString(
+            if (stale) R.string.widget_asof_stale else R.string.widget_asof, age)
+    }
+
     private fun showMessage(
         context: Context,
         views: RemoteViews,
-        wide: Boolean,
+        bucket: WidgetLayout,
         message: String,
     ) {
-        views.setTextViewTextSize(
-            R.id.widget_value, TypedValue.COMPLEX_UNIT_SP, 11f)
-        views.setTextViewText(R.id.widget_value, message)
+        views.setViewVisibility(R.id.widget_message, View.VISIBLE)
+        views.setTextViewText(R.id.widget_message, message)
+        views.setViewVisibility(R.id.widget_value, View.GONE)
         views.setViewVisibility(R.id.widget_asof, View.GONE)
         views.setViewVisibility(R.id.widget_day, View.GONE)
-        if (wide) {
+        if (bucket == WidgetLayout.WIDE) {
             views.setViewVisibility(R.id.widget_name, View.GONE)
+        }
+        if (bucket != WidgetLayout.SMALL) {
             views.setViewVisibility(R.id.widget_total, View.GONE)
         }
+        views.setContentDescription(R.id.widget_root, message)
     }
 
     private fun showData(
         context: Context,
         views: RemoteViews,
-        wide: Boolean,
+        bucket: WidgetLayout,
         widgetSnapshot: WidgetStore.WidgetSnapshot,
         summary: WidgetSummary.Snapshot,
     ) {
@@ -127,20 +162,20 @@ object WidgetRenderer {
         val totalPct = summary.totalGainPct
         val currency = summary.currency
 
-        views.setTextViewTextSize(
-            R.id.widget_value, TypedValue.COMPLEX_UNIT_SP, 15f)
-        views.setTextViewText(
-            R.id.widget_value,
-            WidgetFormat.valueWithCurrency(totalValue, currency))
+        val valueText = WidgetFormat.valueWithCurrency(totalValue, currency)
+        val dayChangeText = WidgetFormat.changeText(dayGain, dayPct)
+        val totalChangeText = WidgetFormat.changeText(totalGain, totalPct)
+        // A failed refresh keeps the last good numbers on screen and labels
+        // the timestamp stale instead of blanking data the user already saw.
+        val freshness = freshnessText(context, widgetSnapshot,
+            stale = widgetSnapshot.attemptFailed)
+
+        views.setViewVisibility(R.id.widget_value, View.VISIBLE)
+        views.setTextViewText(R.id.widget_value, valueText)
+        views.setViewVisibility(R.id.widget_message, View.GONE)
 
         views.setViewVisibility(R.id.widget_asof, View.VISIBLE)
-        views.setTextViewText(
-            R.id.widget_asof,
-            context.getString(
-                R.string.widget_asof,
-                WidgetFormat.formatAsOf(widgetSnapshot.fetchedAt)))
-        // A failed refresh keeps the last good numbers on screen and tints
-        // the timestamp instead of blanking data the user already saw.
+        views.setTextViewText(R.id.widget_asof, freshness)
         views.setTextColor(
             R.id.widget_asof,
             ContextCompat.getColor(
@@ -151,8 +186,7 @@ object WidgetRenderer {
         views.setViewVisibility(R.id.widget_day, View.VISIBLE)
         views.setTextViewText(
             R.id.widget_day,
-            context.getString(R.string.widget_today) + " " +
-                WidgetFormat.changeText(dayGain, dayPct))
+            context.getString(R.string.widget_today) + " " + dayChangeText)
         views.setTextColor(
             R.id.widget_day,
             ContextCompat.getColor(
@@ -160,17 +194,18 @@ object WidgetRenderer {
                 if (WidgetFormat.isUp(dayGain)) R.color.widget_up
                 else R.color.widget_down))
 
-        if (wide) {
+        if (bucket == WidgetLayout.WIDE) {
             views.setViewVisibility(R.id.widget_name, View.VISIBLE)
             // Freshest name wins: the payload's own portfolio_name, then the
             // name saved at connect time, then nothing.
             val displayName = summary.portfolioName ?: widgetSnapshot.portfolioName ?: ""
             views.setTextViewText(R.id.widget_name, displayName)
+        }
+        if (bucket != WidgetLayout.SMALL) {
             views.setViewVisibility(R.id.widget_total, View.VISIBLE)
             views.setTextViewText(
                 R.id.widget_total,
-                context.getString(R.string.widget_total) + " " +
-                    WidgetFormat.changeText(totalGain, totalPct))
+                context.getString(R.string.widget_total) + " " + totalChangeText)
             views.setTextColor(
                 R.id.widget_total,
                 ContextCompat.getColor(
@@ -178,6 +213,21 @@ object WidgetRenderer {
                     if (WidgetFormat.isUp(totalGain)) R.color.widget_up
                     else R.color.widget_down))
         }
+
+        // One combined description for the whole widget: the visible lines
+        // are single-line and truncate, so a screen reader pointed at the
+        // root must still hear the value, both changes, and the freshness.
+        views.setContentDescription(
+            R.id.widget_root,
+            context.getString(
+                R.string.widget_a11y_portfolio,
+                valueText,
+                context.getString(R.string.widget_a11y_day_vs_prev),
+                dayChangeText,
+                context.getString(R.string.widget_total),
+                totalChangeText,
+                freshness,
+            ))
     }
 
     /**
@@ -188,32 +238,37 @@ object WidgetRenderer {
     private fun showUnavailable(
         context: Context,
         views: RemoteViews,
-        wide: Boolean,
+        bucket: WidgetLayout,
         widgetSnapshot: WidgetStore.WidgetSnapshot,
     ) {
-        views.setTextViewTextSize(
-            R.id.widget_value, TypedValue.COMPLEX_UNIT_SP, 11f)
-        views.setTextViewText(
-            R.id.widget_value,
-            context.getString(R.string.widget_prices_unavailable))
+        val unavailable = context.getString(R.string.widget_prices_unavailable)
+        views.setViewVisibility(R.id.widget_message, View.VISIBLE)
+        views.setTextViewText(R.id.widget_message, unavailable)
+        views.setViewVisibility(R.id.widget_value, View.GONE)
         views.setViewVisibility(R.id.widget_day, View.GONE)
-        if (wide) {
+        if (bucket == WidgetLayout.WIDE) {
             views.setViewVisibility(R.id.widget_name, View.GONE)
+        }
+        if (bucket != WidgetLayout.SMALL) {
             views.setViewVisibility(R.id.widget_total, View.GONE)
         }
         val fetchedAt = widgetSnapshot.fetchedAt
         if (fetchedAt > 0L) {
+            val freshness = freshnessText(context, widgetSnapshot, stale = true)
             views.setViewVisibility(R.id.widget_asof, View.VISIBLE)
-            views.setTextViewText(
-                R.id.widget_asof,
-                context.getString(
-                    R.string.widget_asof,
-                    WidgetFormat.formatAsOf(fetchedAt)))
+            views.setTextViewText(R.id.widget_asof, freshness)
             views.setTextColor(
                 R.id.widget_asof,
                 ContextCompat.getColor(context, R.color.widget_stale))
+            views.setContentDescription(
+                R.id.widget_root,
+                unavailable + ". " + freshness + ". " +
+                    context.getString(R.string.widget_error))
         } else {
             views.setViewVisibility(R.id.widget_asof, View.GONE)
+            views.setContentDescription(
+                R.id.widget_root,
+                unavailable + ". " + context.getString(R.string.widget_error))
         }
     }
 

@@ -2,8 +2,10 @@
 <!-- The watchlist widget (#59): a header (title, fetch time, refresh) over a
      scrollable ListView of watched tickers. RemoteViews supports a limited
      view set, so the rows are a RemoteViews collection built by
-     WatchlistWidgetFactory. The renderer shows widget_watchlist_empty and
-     hides the list when there is nothing to show. -->
+     WatchlistWidgetFactory. The refresh button is a 48dp tap target in the
+     header; the icon inside it carries no description because the button
+     does. The renderer shows widget_watchlist_empty and hides the list
+     when there is nothing to show. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_watchlist_root"
     android:layout_width="match_parent"
@@ -24,10 +26,11 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:ellipsize="end"
+            android:includeFontPadding="false"
             android:singleLine="true"
             android:text="@string/widget_watchlist_title"
             android:textColor="@color/widget_text"
-            android:textSize="13sp"
+            android:textSize="14sp"
             android:textStyle="bold" />
 
         <TextView
@@ -36,29 +39,42 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="6dp"
             android:ellipsize="end"
+            android:includeFontPadding="false"
             android:singleLine="true"
             android:textColor="@color/widget_text_muted"
-            android:textSize="9sp" />
+            android:textSize="12sp" />
 
-        <ImageView
-            android:id="@+id/widget_watchlist_refresh"
-            android:layout_width="14dp"
-            android:layout_height="14dp"
-            android:layout_marginStart="6dp"
+        <FrameLayout
+            android:id="@+id/widget_watchlist_refresh_button"
+            android:layout_width="48dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="4dp"
+            android:clickable="true"
             android:contentDescription="@string/widget_refresh"
-            android:scaleType="fitCenter"
-            android:src="@android:drawable/ic_popup_sync" />
+            android:focusable="true"
+            android:gravity="center">
+
+            <ImageView
+                android:id="@+id/widget_watchlist_refresh"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:contentDescription="@null"
+                android:scaleType="fitCenter"
+                android:src="@android:drawable/ic_popup_sync" />
+        </FrameLayout>
     </LinearLayout>
 
     <TextView
         android:id="@+id/widget_watchlist_empty"
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="match_parent"
         android:ellipsize="end"
-        android:paddingTop="6dp"
-        android:singleLine="true"
+        android:gravity="center"
+        android:includeFontPadding="false"
+        android:maxLines="2"
+        android:padding="8dp"
         android:textColor="@color/widget_text_muted"
-        android:textSize="11sp"
+        android:textSize="12sp"
         android:visibility="gone" />
 
     <ListView
@@ -66,7 +82,7 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:layout_marginTop="4dp"
-        android:divider="@null"
-        android:dividerHeight="0dp"
-        android:scrollbars="none" />
+        android:divider="@color/widget_border"
+        android:dividerHeight="1dp"
+        android:scrollbars="vertical" />
 </LinearLayout>

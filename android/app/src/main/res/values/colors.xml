@@ -6,8 +6,9 @@
          (light theme). values-night/colors.xml carries the dark set. -->
     <color name="widget_bg">#FFFFFF</color>
     <color name="widget_text">#1A1A2E</color>
-    <color name="widget_text_muted">#6B7280</color>
+    <color name="widget_text_muted">#4B5563</color>
     <color name="widget_up">#047857</color>
     <color name="widget_down">#B91C1C</color>
-    <color name="widget_stale">#9CA3AF</color>
+    <color name="widget_stale">#92400E</color>
+    <color name="widget_border">#D1D5DB</color>
 </resources>
