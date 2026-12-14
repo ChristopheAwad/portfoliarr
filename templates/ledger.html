@@ -228,6 +228,17 @@
                     <div id="import-report" hidden></div>
                 </div>
 
+                <!-- Portfolio-wide latest recorded BUY date: newest
+                     transaction_date among BUY rows for every security
+                     in the active portfolio (including closed/hidden
+                     positions). ledger.js paints the span only from a
+                     successful /api/transactions reply; it clears to —
+                     when rows are cleared. Quiet unboxed metadata, not
+                     a live region — the 60s poll must not announce it. -->
+                <p class="ledger-latest-buy" id="ledger-latest-buy">
+                    Latest buy: <span id="ledger-latest-buy-date">—</span>
+                </p>
+
                 <!-- Responsive scroll wrapper. The ledger has 12
                      nowrap columns — real readable widths need ~760px,
                      which no phone has. The CSS gives this div

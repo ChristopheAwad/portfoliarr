@@ -48,6 +48,7 @@ const txCancelBtn = txEditingEl.querySelector(".tx-cancel");
 const txSubmitBtn = txForm.querySelector("button[type=submit]");
 const ledgerBody = document.querySelector("#ledger-body");
 const ledgerHead = document.querySelector(".ledger-table thead");
+const latestBuyDateEl = document.querySelector("#ledger-latest-buy-date");
 const txDateInput = txForm.elements.date;
 
 // The collapsible logger. The collapsed state ships in the HTML (`hidden`
@@ -255,6 +256,50 @@ function todayLocalISO() {
     // server-side; "2026-08-05" is the ISO form it demands.
     const pad = (n) => String(n).padStart(2, "0");
     return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+// Portfolio-wide latest recorded BUY date. Strict calendar check: only
+// zero-padded YYYY-MM-DD dates for real days in years 1000–9999 count.
+// The UTC round-trip rejects impossible dates such as 2026-02-30; using
+// setUTCFullYear avoids Date.UTC mapping years 0–99 to 1900–1999 and
+// never parses the date in local time (so no timezone day shift).
+function isStrictIsoDate(value) {
+    if (typeof value !== "string") return false;
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!match) return false;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (year < 1000) return false;
+    const probe = new Date(0);
+    probe.setUTCHours(0, 0, 0, 0);
+    probe.setUTCFullYear(year, month - 1, day);
+    return probe.getUTCFullYear() === year &&
+        probe.getUTCMonth() === month - 1 &&
+        probe.getUTCDate() === day;
+}
+
+// The newest transaction_date among BUY rows only; SELL rows never count,
+// and invalid dates never outrank valid ones. ISO dates sort
+// chronologically, so comparing the validated strings is exact.
+function latestBuyDate(transactions) {
+    let latest = null;
+    for (const tx of transactions) {
+        if (!tx || tx.transaction_type !== "BUY") continue;
+        const date = tx.transaction_date;
+        if (!isStrictIsoDate(date)) continue;
+        if (latest === null || date > latest) latest = date;
+    }
+    return latest;
+}
+
+// The ONE writer for the readout. Kept out of renderLedger on purpose:
+// cached re-renders (sort, column drag, privacy eye) must not change it.
+// Only a fresh successful payload paints a date; lifecycle paths that
+// clear/replace rows call paintLatestBuy(null) so the display never shows
+// another portfolio's date or a date whose rows are gone.
+function paintLatestBuy(date) {
+    latestBuyDateEl.textContent = date || "—";
 }
 
 // Replace the tbody's contents with one full-width message row (empty
@@ -1476,6 +1521,10 @@ async function refreshLedger() {
         const transactions = await response.json();
         if (!isCurrent()) return;
         if (!Array.isArray(transactions)) throw new Error("Invalid ledger response");
+        // Paint from the FULL payload before renderLedger's early returns:
+        // zero transactions, SELL-only, and hidden-closed-position states
+        // still need the right date, and closed buys still count.
+        paintLatestBuy(latestBuyDate(transactions));
         lastTransactions = transactions; // cache for action-click lookups
         ledgerStale = false; // fresh quotes — live cells and Sell may return
         ledgerHasResult = true;
@@ -1493,6 +1542,7 @@ async function refreshLedger() {
             // or unreachable, so say exactly that.
             lastTransactions = [];
             ledgerHasResult = false;
+            paintLatestBuy(null);
             setLedgerMessage("Ledger unavailable");
         }
     }
@@ -1507,6 +1557,7 @@ usdNativeToggle.addEventListener("change", () => {
     lastTransactions = [];
     ledgerHasResult = false;
     ledgerStale = false;
+    paintLatestBuy(null);
     setLedgerMessage("Loading ledger...");
     refreshLedger();
 });
@@ -2182,6 +2233,7 @@ portfolioReady.then(() => {
     // portfoliolistchange. Its null result can mean either an empty list or
     // a failed read, so leave the shared status to explain which one it is.
     if (!currentPortfolioId()) {
+        paintLatestBuy(null);
         setLedgerMessage("Portfolio unavailable");
         resetClosedSales("unavailable");
         return;
@@ -2201,6 +2253,7 @@ function resetPortfolioViews(hasPortfolio) {
     previewText = null;
     importCommitBtn.hidden = true;
     importReportEl.hidden = true;
+    paintLatestBuy(null);
     setLedgerMessage(hasPortfolio ? "Loading portfolio..." : "No portfolios available");
     resetClosedSales(hasPortfolio ? "loading" : "no-portfolio");
 }

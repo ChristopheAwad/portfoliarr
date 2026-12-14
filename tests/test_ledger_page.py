@@ -40,6 +40,7 @@ LEDGER_MARKERS = [
     'id="tx-logger-wrap"',     # the logger's collapsible region
     'id="import-panel"',       # the paste-to-import panel
     'id="hide-ledger-toggle"', # the ledger's privacy eye
+    'id="ledger-latest-buy"',  # the portfolio-wide latest buy readout
 ]
 
 # The closed-sales table's column hooks — ledger.js reads these.

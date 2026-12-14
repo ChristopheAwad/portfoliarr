@@ -34,6 +34,7 @@ if __name__ != "__main__":
         "portfolio_list_becomes_empty",
         "portfolio_startup_recovery",
         "portfolio_initial_empty",
+        "latest_buy_readout",
     ])
     def test_ledger_in_browser(client, tmp_path, scenario):
         probe = subprocess.run(
@@ -87,9 +88,9 @@ FETCH_STUB = r"""(() => {
 
 
 def tx(ident, ticker="BRK.B", *, qty=1, kind="BUY", currency="CAD",
-       price=10.12345, quoted=True):
+       price=10.12345, quoted=True, date="2026-01-02"):
     row = {
-        "id": ident, "ticker": ticker, "transaction_date": "2026-01-02",
+        "id": ident, "ticker": ticker, "transaction_date": date,
         "transaction_type": kind, "qty": qty, "price": price,
         "currency": currency, "display_currency": currency,
         "price_display": price, "fee": 0.5,
@@ -466,6 +467,7 @@ def empty_and_closed_positions(page):
 
 def portfolio_list_becomes_empty(page):
     boot(page, [tx(1)], {"rows": [sale()], "total_realized": 4})
+    assert page.locator("#ledger-latest-buy-date").inner_text() == "2026-01-02"
     click_group(page, "BRK.B")
     page.locator("#closed-sales-toggle").click()
     assert page.locator(".closed-sales-row").count() == 1
@@ -480,6 +482,7 @@ def portfolio_list_becomes_empty(page):
     assert page.locator(".tx-detail").count() == 0
     assert page.locator(".closed-sales-row").count() == 0
     assert page.locator("#realized-total").inner_text() == "—"
+    assert page.locator("#ledger-latest-buy-date").inner_text() == "—"
     assert "No portfolios" in page.locator("#ledger-body").inner_text()
     assert "No portfolios" in page.locator("#closed-sales-body").inner_text()
     answer(page, old_ledger, [tx(99, "STALE")])
@@ -488,6 +491,7 @@ def portfolio_list_becomes_empty(page):
     assert page.locator(".ledger-group").count() == 0
     assert page.locator(".closed-sales-row").count() == 0
     assert page.locator("#realized-total").inner_text() == "—"
+    assert page.locator("#ledger-latest-buy-date").inner_text() == "—"
     page.evaluate("async () => { await refreshPortfolioList(); }")
     ledger = wait_request(page, "/api/transactions", 3)
     sales = wait_request(page, "/api/portfolio/realized", 3)
@@ -538,6 +542,101 @@ def portfolio_initial_empty(page):
     flush_response(page)
     assert len(request_indices(page, "/api/transactions")) == 1
     assert len(request_indices(page, "/api/portfolio/realized")) == 1
+
+
+def latest_buy_readout(page):
+    rows = [
+        tx(1, "AAA", date="2026-03-01"),
+        tx(2, "BBB", date="2026-04-20", kind="BUY"),
+        tx(3, "BBB", date="2026-05-10", kind="SELL"),
+        tx(4, "CCC", date="2026-06-01", kind="BUY"),
+        tx(5, "CCC", date="2026-06-15", kind="SELL"),
+    ]
+    boot(page, rows)
+    readout = page.locator("#ledger-latest-buy-date")
+    assert readout.inner_text() == "2026-06-01"
+    assert page.locator('.ledger-group[data-ticker="CCC"]').count() == 0
+
+    # Cached re-renders (sort, privacy eye) leave the date alone, and privacy
+    # never masks a date.
+    page.locator('.ledger-table th[data-col="ticker"]').dispatch_event("click")
+    page.locator("#hide-ledger-toggle").click()
+    assert readout.inner_text() == "2026-06-01"
+    page.locator("#hide-ledger-toggle").click()
+    assert readout.inner_text() == "2026-06-01"
+
+    # Currency toggle clears with the loading state, then repaints the date.
+    page.locator("#usd-native-toggle").check()
+    pending = wait_request(page, "/api/transactions", 2)
+    assert readout.inner_text() == "—"
+    answer(page, pending, rows)
+    page.wait_for_function("document.querySelector('#ledger-latest-buy-date').textContent === '2026-06-01'")
+
+    # Failed refresh keeps rows and their date; sort/privacy cannot change it.
+    page.evaluate("() => { refreshLedger(); }")
+    reject(page, wait_request(page, "/api/transactions", 3))
+    page.wait_for_function("!document.querySelector('.ticker-sell-btn')")
+    assert readout.inner_text() == "2026-06-01"
+    page.locator('.ledger-table th[data-col="ticker"]').dispatch_event("click")
+    page.locator("#hide-ledger-toggle").click()
+    assert readout.inner_text() == "2026-06-01"
+    page.locator("#hide-ledger-toggle").click()
+
+    # Future-dated BUY counts.
+    page.evaluate("() => { refreshLedger(); }")
+    answer(page, wait_request(page, "/api/transactions", 4),
+           [tx(10, "FUT", date="2030-01-02", kind="BUY")])
+    page.wait_for_function("document.querySelector('#ledger-latest-buy-date').textContent === '2030-01-02'")
+
+    # A newer impossible calendar date is ignored; only invalid BUYs show —.
+    page.evaluate("() => { refreshLedger(); }")
+    answer(page, wait_request(page, "/api/transactions", 5),
+           [tx(11, "BAD", date="2027-02-30"),
+            tx(15, "NOPAD", date="2027-1-05"),
+            tx(16, "EARLY", date="0999-12-31"),
+            tx(17, "BADMONTH", date="2027-13-01"),
+            tx(18, "BADLEAP", date="2026-02-29"),
+            tx(12, "GOOD", date="2026-07-04")])
+    page.wait_for_function("document.querySelector('#ledger-latest-buy-date').textContent === '2026-07-04'")
+    page.evaluate("() => { refreshLedger(); }")
+    answer(page, wait_request(page, "/api/transactions", 6),
+           [tx(13, "BAD", date="2026-02-30")])
+    page.wait_for_function("document.querySelector('#ledger-latest-buy-date').textContent === '—'")
+
+    # SELL-only and empty ledgers have no buy date.
+    page.evaluate("() => { refreshLedger(); }")
+    answer(page, wait_request(page, "/api/transactions", 7),
+           [tx(14, "SELL", date="2026-08-01", kind="SELL")])
+    page.wait_for_function("document.querySelector('#ledger-latest-buy-date').textContent === '—'")
+    page.evaluate("() => { refreshLedger(); }")
+    answer(page, wait_request(page, "/api/transactions", 8), [])
+    page.wait_for_function("document.querySelector('#ledger-body').textContent.includes('No transactions yet')")
+    assert readout.inner_text() == "—"
+
+    # All positions hidden still counts their buys; a later failed refresh
+    # clears the table and the date because no rows remain on screen.
+    page.evaluate("() => { refreshLedger(); }")
+    answer(page, wait_request(page, "/api/transactions", 9),
+           [tx(20, "CLOSED", date="2026-08-08"),
+            tx(21, "CLOSED", date="2026-08-09", kind="SELL")])
+    page.wait_for_function("document.querySelector('#ledger-body').textContent.includes('No open positions')")
+    assert readout.inner_text() == "2026-08-08"
+    page.evaluate("() => { refreshLedger(); }")
+    reject(page, wait_request(page, "/api/transactions", 10))
+    page.wait_for_function("document.querySelector('#ledger-body').textContent.includes('Ledger unavailable')")
+    assert readout.inner_text() == "—"
+    page.evaluate("() => { refreshLedger(); }")
+    answer(page, wait_request(page, "/api/transactions", 11),
+           [tx(22, "AAA", date="2026-09-09")])
+    page.wait_for_function("document.querySelector('#ledger-latest-buy-date').textContent === '2026-09-09'")
+
+    # Switching portfolio clears the old portfolio's date until new data lands.
+    page.locator("#portfolio-select").select_option("2")
+    page.wait_for_function("document.querySelector('#ledger-body').textContent.includes('Loading portfolio')")
+    assert readout.inner_text() == "—"
+    answer(page, wait_request(page, "/api/transactions", 12),
+           [tx(30, "NEW", date="2026-11-11")])
+    page.wait_for_function("document.querySelector('#ledger-latest-buy-date').textContent === '2026-11-11'")
 
 
 def main():
