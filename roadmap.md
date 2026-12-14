@@ -776,7 +776,7 @@ No backend change: derive it from the existing transaction payload.
 **Effort:** 1 day
 **Files:** `templates/ledger.html`, `static/js/ledger.js`, `static/style.css`, `tests/test_ledger_lazy_behavior.py`, `tests/test_ledger_page.py`
 **Depends on:** Nothing
-**Status:** in progress
+**Status:** shipped 2026-12-14 (PR #125)
 
 ---
 
