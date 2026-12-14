@@ -766,6 +766,20 @@ the installation in a separate SQLite file with bounded retention.
 
 ## Tier 2.5 — Quick Extends (1 day each)
 
+### 66. Latest Buy Date on the Ledger
+Show one quiet, muted readout above the ledger table with the newest recorded
+BUY date across every security in the active portfolio. Include closed/hidden
+positions, ignore SELL rows and invalid dates, show `—` when there are no
+buys, and clear the readout when rows are cleared or the portfolio changes.
+No backend change: derive it from the existing transaction payload.
+
+**Effort:** 1 day
+**Files:** `templates/ledger.html`, `static/js/ledger.js`, `static/style.css`, `tests/test_ledger_lazy_behavior.py`, `tests/test_ledger_page.py`
+**Depends on:** Nothing
+**Status:** in progress
+
+---
+
 ### 9. Dashboard Period Return Readout
 Add a quiet, period-aware return directly above the dashboard chart while
 keeping the header's live `Today` and cost-based `Total` facts unchanged. Use
@@ -1023,6 +1037,7 @@ Tier 2.5:
   33. Watchlist Target Prices ────────── independent
   50. Rebalance Share Counts ─────────── depends on #28
   60. Android Launcher Icon Port ─────── depends on #25 (shipped)
+  66. Latest Buy Date on the Ledger ──── independent
 
 Tier 3 (all independent):
   11. Search Caching ──────────────────┐
@@ -1090,6 +1105,7 @@ For maximum compounding value:
 63. **Loading Performance and Duplicate Work** → shared history work and trustworthy measurements (shipped)
 64. **Responsive Charts, Startup, and Lazy Ledger** → the approved first audit pass, built on #61 and #63
 65. **Local performance telemetry** → measure waits and failures on an opted-in installation
+66. **Latest Buy Date on the Ledger** → the newest recorded buy across the active portfolio, shown quietly above the table
 47. **Database Backup and Restore** → a copy of the whole ledger you can put back
 11. **Search Caching** → resilience
 12. **Stats Caching** → performance
