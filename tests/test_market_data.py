@@ -1129,3 +1129,123 @@ def test_search_failure_propagates(monkeypatch):
     monkeypatch.setattr(market_data, "yf", ExplodingYf)
     with pytest.raises(ConnectionError):
         market_data.search_tickers("apple")
+
+
+# ── WS listing resolution ─────────────────────────────────────────────
+
+def test_normalize_listing_name_handles_case_hyphen_ampersand_punctuation():
+    assert market_data.normalize_listing_name(
+        "Avantis CIBC All-equity Asset Allocation ETF") == \
+        "avantis cibc all equity asset allocation etf"
+    assert market_data.normalize_listing_name(
+        "All-Equity & Income, Ltd.") == "all equity and income ltd"
+    assert market_data.normalize_listing_name("  Équité  ") == "equite"
+    assert market_data.normalize_listing_name(None) == ""
+    assert market_data.normalize_listing_name(123) == ""
+
+
+WS_CAGE_HITS = [
+    {"symbol": "CAGE", "shortname": "Calamos Autocallable Growth ETF",
+     "longname": None},
+    {"symbol": "CAGE.TO", "shortname": "AVANTIS CIBC ALL EQTY ASSET ALL",
+     "longname": "Avantis CIBC All-Equity Asset Allocation ETF"},
+    {"symbol": "CAGEX", "shortname": "Calamos Global Equity Fund-Clas",
+     "longname": "Calamos Global Equity A"},
+    {"symbol": "CAGE.NE", "shortname": "AVANTIS CIBC ALL-EQUITY ASSET A",
+     "longname": None},
+]
+
+
+def test_select_ws_listing_resolves_sample_to_cage_to():
+    assert market_data.select_ws_listing(
+        "CAGE", "Avantis CIBC All-equity Asset Allocation ETF",
+        WS_CAGE_HITS) == "CAGE.TO"
+
+
+def test_select_ws_listing_rejects_wrong_listing_only():
+    with pytest.raises(ValueError):
+        market_data.select_ws_listing(
+            "CAGE", "Avantis CIBC All-equity Asset Allocation ETF",
+            [WS_CAGE_HITS[0]])
+
+
+def test_select_ws_listing_rejects_ambiguous_exact_matches():
+    candidates = [
+        WS_CAGE_HITS[1],
+        {"symbol": "CAGE.NE", "longname":
+         "Avantis CIBC All-Equity Asset Allocation ETF", "shortname": None},
+    ]
+    with pytest.raises(ValueError) as exc:
+        market_data.select_ws_listing(
+            "CAGE", "Avantis CIBC All-equity Asset Allocation ETF",
+            candidates)
+    assert "CAGE.TO" in str(exc.value)
+    assert "CAGE.NE" in str(exc.value)
+
+
+def test_select_ws_listing_symbol_predicate():
+    hit = {"symbol": "CAGEX",
+           "longname": "Avantis CIBC All-Equity Asset Allocation ETF"}
+    with pytest.raises(ValueError):
+        market_data.select_ws_listing(
+            "CAGE", "Avantis CIBC All-Equity Asset Allocation ETF", [hit])
+
+    # An already-suffixed source requires an exact symbol, never its base.
+    with pytest.raises(ValueError):
+        market_data.select_ws_listing(
+            "CAGE.TO", "Avantis CIBC All-Equity Asset Allocation ETF",
+            [WS_CAGE_HITS[0]])
+
+
+def test_select_ws_listing_returns_uppercase_candidate_symbol():
+    hit = {"symbol": "cage.to",
+           "longname": "Avantis CIBC All-Equity Asset Allocation ETF"}
+    assert market_data.select_ws_listing(
+        "CAGE", "Avantis CIBC All-equity Asset Allocation ETF",
+        [hit]) == "CAGE.TO"
+
+
+def test_select_ws_listing_counts_same_symbol_once():
+    hit = {"symbol": "CAGE.TO",
+           "shortname": "Avantis CIBC All-Equity Asset Allocation ETF",
+           "longname": "Avantis CIBC All-Equity Asset Allocation ETF"}
+    assert market_data.select_ws_listing(
+        "CAGE", "Avantis CIBC All-equity Asset Allocation ETF",
+        [hit]) == "CAGE.TO"
+
+
+@pytest.mark.parametrize("fund", ["---", " ", None])
+def test_select_ws_listing_rejects_empty_normalized_fund(fund):
+    with pytest.raises(ValueError):
+        market_data.select_ws_listing("CAGE", fund, WS_CAGE_HITS)
+
+
+def test_select_ws_listing_skips_symbol_less_hits():
+    hits = [
+        {"longname": "Avantis CIBC All-Equity Asset Allocation ETF"},
+        {"symbol": 123, "longname":
+         "Avantis CIBC All-Equity Asset Allocation ETF"},
+    ]
+    with pytest.raises(ValueError):
+        market_data.select_ws_listing(
+            "CAGE", "Avantis CIBC All-equity Asset Allocation ETF", hits)
+
+
+def test_resolve_ws_ticker_queries_ticker_with_limit_ten(fake_yf):
+    fake_yf.state["search"] = WS_CAGE_HITS
+    assert market_data.resolve_ws_ticker(
+        " cage ", "Avantis CIBC All-equity Asset Allocation ETF") == "CAGE.TO"
+    assert ("search", "CAGE", 10) in fake_yf.calls
+
+
+def test_resolve_ws_ticker_propagates_search_failure(monkeypatch):
+    class ExplodingSearch:
+        def __init__(self, query, max_results=8):
+            raise ConnectionError("yahoo down")
+
+    class ExplodingYf:
+        Search = ExplodingSearch
+
+    monkeypatch.setattr(market_data, "yf", ExplodingYf)
+    with pytest.raises(ConnectionError):
+        market_data.resolve_ws_ticker("CAGE", "Fund")

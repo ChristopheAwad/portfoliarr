@@ -126,6 +126,29 @@ def test_import_zero_on_http_success_is_counted(client):
         "total": 1, "outcomes": {"failed": {"format": 1}}}
 
 
+def test_import_ws_resolution_failure_is_unquotable(client, monkeypatch):
+    client.put(SETTINGS, json={"enabled": True})
+
+    def fail_resolution(ticker, fund_name):
+        raise ValueError("no matching Yahoo listing")
+
+    monkeypatch.setattr(routes, "resolve_ws_ticker", fail_resolution)
+    text = (
+        "not a valid ws row\n"
+        "CAGE - Issuer - Avantis CIBC All-equity Asset Allocation ETF: "
+        "Bought 1 shares at $10 per share (executed at 2026-10-05)"
+    )
+    assert client.post("/api/transactions/import/preview",
+                       json={"text": text, "format": "ws"}).status_code == 200
+    assert client.post("/api/transactions/import/commit",
+                       json={"text": text, "format": "ws"}).status_code == 200
+    actions = client.get(REPORT).json["actions"]
+    assert actions["import_preview"] == {
+        "total": 1, "outcomes": {"failed": {"unquotable": 1}}}
+    assert actions["import_commit"] == {
+        "total": 1, "outcomes": {"failed": {"unquotable": 1}}}
+
+
 def test_save_and_preview_request_outcomes(client, monkeypatch):
     monkeypatch.setattr(routes, "get_quote", {"TEST": {"currency": "CAD"}}.__getitem__)
     assert client.put(SETTINGS, json={"enabled": True}).status_code == 200

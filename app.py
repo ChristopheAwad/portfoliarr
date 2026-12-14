@@ -53,7 +53,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 # and the transaction ledger.
 from market_data import (
     get_quote, get_name, get_stats, get_financials, get_events, get_profile, get_history,
-    search_tickers,
+    search_tickers, resolve_ws_ticker,
     get_fx_rate, get_fx_rate_on, get_price_on, PERIOD_MAP, get_volume_leaders
 )
 import db
@@ -5071,14 +5071,21 @@ def remove_ticker_transactions(symbol):
 # ---------------------------------------------------------------------------
 # TRANSACTION IMPORTER — bulk-load a pasted batch of transactions.
 #
-# The source format: tab-separated rows, four columns each —
-#     CM<TAB>16 Mar 2026<TAB>132.55<TAB>1.296383
-# No side column (every row is a BUY) and no currency (derived from
-# yfinance, exactly as POST /api/transactions does for hand-logged rows).
+# Two source formats, chosen by the request's "format" value:
+#   tsv (default): tab-separated rows, four columns each —
+#       CM<TAB>16 Mar 2026<TAB>132.55<TAB>1.296383
+#   ws: Wealthsimple-style sentences, one per line —
+#       CAGE - CIBC Asset Management Inc. - Avantis CIBC All-equity Asset
+#       Allocation ETF: Bought 0.9167 shares at $23.17 per share
+#       (executed at 2026-10-05)
+# No side column (every imported row is a BUY) and no currency (derived
+# from yfinance, exactly as POST /api/transactions does for hand-logged
+# rows). WS rows resolve their bare ticker to ONE Yahoo listing by matching
+# the fund description; no match or an ambiguous match is an error.
 #
 # Two routes, one parse function:
-#   preview — parse + quote-check, return the report, write NOTHING. The
-#             user sees exactly what commit would store before agreeing.
+#   preview — parse + resolve/quote-check, return the report, write NOTHING.
+#             The user sees exactly what commit would store before agreeing.
 #   commit  — re-parse the SAME text (the server trusts nothing the client
 #             could have edited between the two calls), then write.
 # Best-effort per row, matching this codebase's resilience philosophy
@@ -5086,25 +5093,34 @@ def remove_ticker_transactions(symbol):
 # has a typo — valid rows import, broken rows come back with reasons.
 # ---------------------------------------------------------------------------
 
+IMPORT_FORMATS = ("tsv", "ws")
+_WS_LINE_RE = re.compile(
+    r"^(?P<head>.+): (?P<action>\S+) (?P<qty>[^ ]+) shares at "
+    r"\$(?P<price>[^ ]+) per share \(executed at (?P<date>[^)]+)\)$"
+)
+_WS_NUMBER_RE = re.compile(r"^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$")
+_WS_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WS_FORMAT_ERROR = (
+    "expected WS format: TICKER - ISSUER - FUND NAME: Bought QTY shares "
+    "at $PRICE per share (executed at YYYY-MM-DD)"
+)
 
-def parse_import_text(text):
-    """Parse a paste of tab-separated transaction rows into report dicts.
 
-    Returns a list where every item describes ONE line of the paste:
-      * a valid row: the normalized fields (ticker, transaction_date,
-        price, qty, transaction_type) with error=None
-      * a broken row: error="<human-readable reason>" — whichever fields
-        parsed before the failure are filled in, the rest stay None
-    Both shapes carry "line" (1-based position in the paste) and "raw"
-    (the original text) so a report can point at the exact spot. Broken
-    rows are DATA, not exceptions: one bad line must never abort the
-    whole batch — the report needs the good rows AND the bad reasons.
+def _new_import_row(line_no, line):
+    return {
+        "line": line_no,
+        "raw": line,
+        "ticker": None,
+        "transaction_date": None,
+        "price": None,
+        "qty": None,
+        "transaction_type": None,
+        "error": None,
+    }
 
-    Deliberately STRICT: exactly four tab-separated columns, no "$"
-    stripping, no whitespace-split fallback. Parsing exactly the known
-    format keeps every failure loud (a named error the user can fix)
-    instead of silently storing a mis-parsed fact.
-    """
+
+def _parse_tsv_import_rows(text):
+    """Parse the original four-column tab-separated format."""
     rows = []
     # splitlines() handles both Unix (\n) and Windows (\r\n) endings, and
     # a trailing newline simply produces no extra element. Blank lines are
@@ -5116,16 +5132,7 @@ def parse_import_text(text):
             continue
         # Every line gets a row dict up front — even one that fails at the
         # first check must appear in the report (with its reason).
-        row = {
-            "line": line_no,
-            "raw": line,
-            "ticker": None,
-            "transaction_date": None,
-            "price": None,
-            "qty": None,
-            "transaction_type": None,
-            "error": None,
-        }
+        row = _new_import_row(line_no, line)
         rows.append(row)
 
         fields = line.split("\t")
@@ -5200,21 +5207,162 @@ def parse_import_text(text):
     return rows
 
 
-def _import_text_or_error():
-    """Shared body check for both import routes: unwrap {"text": "..."}.
+def _parse_ws_number(value, field_name):
+    if not _WS_NUMBER_RE.fullmatch(value):
+        return None, f"{field_name} must be a positive number, got '{value}'"
+    number = float(value.replace(",", ""))
+    if not math.isfinite(number):
+        return None, f"{field_name} must be finite, got '{value}'"
+    if number <= 0:
+        return None, f"{field_name} must be greater than 0, got '{value}'"
+    return number, None
 
-    Returns (text, None) on success, (None, (response, status)) when the
-    body is missing, not JSON, not a dict, or carries blank text — the
-    same (value, error) convention as validate_tx_fields.
+
+def _parse_ws_import_rows(text):
+    """Parse Wealthsimple-style sentence rows; pure (no network)."""
+    rows = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        row = _new_import_row(line_no, line)
+        rows.append(row)
+
+        match = _WS_LINE_RE.fullmatch(line)
+        if not match:
+            row["error"] = _WS_FORMAT_ERROR
+            continue
+
+        head = match.group("head")
+        parts = head.split(" - ", 2)
+        if len(parts) != 3:
+            row["error"] = _WS_FORMAT_ERROR
+            continue
+        ticker, issuer, fund_name = (part.strip() for part in parts)
+        if not ticker or not issuer or not fund_name:
+            row["error"] = _WS_FORMAT_ERROR
+            continue
+
+        row["ticker"] = ticker.upper()
+        row["_ws_fund_name"] = fund_name
+
+        action = match.group("action")
+        if action == "Sold":
+            row["error"] = "only Bought rows are supported, got 'Sold'"
+            continue
+        if action != "Bought":
+            row["error"] = (
+                f"action must be Bought, got '{action}'")
+            continue
+
+        qty_text = match.group("qty")
+        price_text = match.group("price")
+        row["qty"], qty_error = _parse_ws_number(qty_text, "qty")
+        if qty_error:
+            row["error"] = qty_error
+            continue
+        row["price"], price_error = _parse_ws_number(price_text, "price")
+        if price_error:
+            row["error"] = price_error
+            continue
+
+        date_text = match.group("date")
+        if not _WS_DATE_RE.fullmatch(date_text):
+            row["error"] = (
+                f"date must be like '2026-10-05', got '{date_text}'")
+            continue
+        try:
+            row["transaction_date"] = date.fromisoformat(date_text).isoformat()
+        except ValueError:
+            row["error"] = f"date must be a valid date, got '{date_text}'"
+            continue
+
+        row["transaction_type"] = "BUY"
+
+    return rows
+
+
+def parse_import_text(text, fmt="tsv"):
+    """Parse a paste of transaction rows into report dicts.
+
+    `fmt` is "tsv" (default, original format) or "ws" (Wealthsimple
+    sentences). Unknown formats raise ValueError; routes validate first.
+    Returns a list where every item describes ONE line of the paste:
+      * a valid row: normalized fields with error=None
+      * a broken row: error="<human-readable reason>" — partial fields stay
+    Both shapes carry "line" and "raw". Broken rows are DATA, never
+    exceptions: one bad line must not abort the batch. WS rows also carry
+    private `_ws_fund_name` for the resolver; `_resolve_ws_rows` removes it
+    before any response is serialized.
+    """
+    if fmt == "tsv":
+        return _parse_tsv_import_rows(text)
+    if fmt == "ws":
+        return _parse_ws_import_rows(text)
+    raise ValueError(f"unknown import format: {fmt!r}")
+
+
+def _import_text_or_error():
+    """Shared body check for both import routes.
+
+    Returns (text, format, None) on success. Returns (None, None,
+    (response, status)) when the body is missing/not JSON/not a dict, the
+    text is not a nonblank string, or the format is not exactly "tsv" or
+    "ws". Missing format defaults to "tsv" for old clients.
     """
     body = request.get_json(silent=True)
     text = body.get("text") if isinstance(body, dict) else None
     if not isinstance(text, str) or not text.strip():
-        return None, (
+        return None, None, (
             jsonify({"error": "expected JSON body like {\"text\": \"<pasted rows>\"}"}),
             400,
         )
-    return text, None
+    fmt = body.get("format", "tsv")
+    if not isinstance(fmt, str) or fmt not in IMPORT_FORMATS:
+        return None, None, (
+            jsonify({"error": "format must be 'tsv' or 'ws'"}),
+            400,
+        )
+    return text, fmt, None
+
+
+def _resolve_ws_rows(rows):
+    """Resolve WS source tickers to unique Yahoo listings.
+
+    Returns the set of line numbers whose resolution failed. Memoizes by
+    (uppercased source ticker, raw fund name) per request, caching both
+    successes and failures. Removes `_ws_fund_name` from every WS row on
+    every path so it never leaks into a response or database call. TSV
+    rows are untouched and return an empty failure set.
+    """
+    failed_lines = set()
+    memo = {}
+    for row in rows:
+        if "_ws_fund_name" not in row:
+            continue
+        source = row["ticker"]
+        fund_name = row.pop("_ws_fund_name")
+        if row["error"] is not None:
+            continue
+        key = (source, fund_name)
+        if key not in memo:
+            try:
+                memo[key] = (resolve_ws_ticker(source, fund_name), None)
+            except ValueError as exc:
+                memo[key] = (None, str(exc))
+            except Exception:
+                memo[key] = (
+                    None,
+                    f"could not resolve WS ticker {source} to a unique "
+                    "Yahoo listing",
+                )
+        resolved, error = memo[key]
+        if error is not None:
+            row["error"] = error
+            failed_lines.add(row["line"])
+        else:
+            row["ticker"] = resolved
+    return failed_lines
 
 
 def _quote_unique_tickers(rows, include_failures=False):
@@ -5281,6 +5429,7 @@ def mark_import_duplicates(rows, existing):
 def import_preview():
     """Parse the paste and quote-check its tickers. Writes NOTHING.
 
+    Body {"text": ..., "format": "tsv" | "ws"}; missing format means "tsv".
     Returns {"rows": [...], "valid_count": n, "invalid_count": m,
     "duplicate_count": k}, where valid rows are decorated with their
     yfinance-derived "currency", the date-derived "fx_rate" (the USDCAD
@@ -5291,12 +5440,13 @@ def import_preview():
     trustworthy: the ledger is untouched, so previewing is always safe.
     """
     _start_telemetry_action("import_preview")
-    text, error = _import_text_or_error()
+    text, fmt, error = _import_text_or_error()
     if error:
         g.telemetry_outcome = ("failed", "format")
         return error
 
-    rows = parse_import_text(text)
+    rows = parse_import_text(text, fmt)
+    resolution_failed_lines = _resolve_ws_rows(rows)
     quotes, quote_failures = _quote_unique_tickers(rows, include_failures=True)
     _log_aggregate_degradation(
         "market_quotes_degraded", "import_preview", len(quotes),
@@ -5306,7 +5456,9 @@ def import_preview():
     reasons = set()
     for row in rows:
         if row["error"] is not None:
-            reasons.add("format")
+            reasons.add(
+                "unquotable" if row["line"] in resolution_failed_lines
+                else "format")
             continue  # already broken at parse time — leave that reason
         quote = quotes[row["ticker"]]
         if quote is None:
@@ -5340,10 +5492,11 @@ def import_preview():
 def import_commit():
     """Write the paste's valid rows into the ledger. Best-effort per row.
 
-    Body {"text": ...} AGAIN — the same text preview saw. Re-parsing
-    server-side (instead of trusting a client-sent row list) means the
-    ledger only ever stores what THIS parse says; the browser had no
-    opportunity to edit anything in between.
+    Body {"text": ..., "format": "tsv" | "ws"} AGAIN — the same text and
+    format preview saw (missing format means "tsv"). Re-parsing and
+    re-resolving server-side (instead of trusting a client-sent row list)
+    means the ledger only ever stores what THIS parse says; the browser had
+    no opportunity to edit anything in between.
 
     Returns {"imported": n, "failed": [...]} at 200 even when imported
     is 0 — the request succeeded; the report IS the answer. A 400 would
@@ -5351,12 +5504,13 @@ def import_commit():
     qualified".
     """
     _start_telemetry_action("import_commit")
-    text, error = _import_text_or_error()
+    text, fmt, error = _import_text_or_error()
     if error:
         g.telemetry_outcome = ("failed", "format")
         return error
 
-    rows = parse_import_text(text)
+    rows = parse_import_text(text, fmt)
+    resolution_failed_lines = _resolve_ws_rows(rows)
     quotes, quote_failures = _quote_unique_tickers(rows, include_failures=True)
     _log_aggregate_degradation(
         "market_quotes_degraded", "import_commit", len(quotes),
@@ -5372,7 +5526,9 @@ def import_commit():
     reasons = set()
     for row in rows:
         if row["error"] is not None:
-            reasons.add("format")
+            reasons.add(
+                "unquotable" if row["line"] in resolution_failed_lines
+                else "format")
             failed.append(row)  # parse-stage failure: report it, skip it
             continue
 

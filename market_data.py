@@ -9,8 +9,10 @@ This module knows nothing about Flask or HTTP — routes decide that.
 """
 
 import math
+import re
 import threading
 import time
+import unicodedata
 from concurrent.futures import Future
 from numbers import Real
 
@@ -1595,6 +1597,22 @@ def get_price_on(symbol, date_iso):
     return price
 
 
+def _search_raw(query, max_results):
+    """Run one Yahoo search and record its duration. Returns raw hit dicts.
+
+    Shared by the navbar's search and the WS importer's listing resolver;
+    both need the same yf.Search call and perf metric, but different fields.
+    """
+    started = time.perf_counter()
+    try:
+        hits = yf.Search(query, max_results=max_results).quotes
+    except Exception:
+        perf.record("market.search", (time.perf_counter() - started) * 1000)
+        raise
+    perf.record("market.search", (time.perf_counter() - started) * 1000)
+    return hits or []
+
+
 def search_tickers(query, limit=8):
     """Search Yahoo's ticker universe for a free-text query.
 
@@ -1621,12 +1639,7 @@ def search_tickers(query, limit=8):
     Raises on network failure — the boundary rule: this layer reports,
     the route layer decides the HTTP response.
     """
-    started = time.perf_counter()
-    try:
-        hits = yf.Search(query, max_results=limit).quotes
-    except Exception:
-        perf.record("market.search", (time.perf_counter() - started) * 1000)
-        raise
+    hits = _search_raw(query, max_results=limit)
     results = []
     for hit in hits:
         symbol = hit.get("symbol")
@@ -1640,8 +1653,79 @@ def search_tickers(query, limit=8):
             "exchange": hit.get("exchDisp") or hit.get("exchange"),
             "type": hit.get("typeDisp"),
         })
-    perf.record("market.search", (time.perf_counter() - started) * 1000)
     return results
+
+
+# ── WS importer: ticker resolution ────────────────────────────────────
+#
+# A WS sentence carries a bare symbol plus the fund's description. A bare
+# symbol can be ambiguous on Yahoo (CAGE is a US ETF, while the CIBC fund
+# described in the line is CAGE.TO). Resolve by searching Yahoo for the
+# bare symbol, keeping listings based on that symbol, and requiring ONE
+# unique exact normalized-name match. No match or a tie is an error — the
+# importer never falls back to the possibly-wrong bare symbol.
+
+def normalize_listing_name(name):
+    """Normalize a fund/listing name for exact comparison."""
+    if not isinstance(name, str):
+        return ""
+    ascii_name = unicodedata.normalize("NFKD", name).encode(
+        "ascii", "ignore").decode("ascii")
+    ascii_name = ascii_name.casefold().replace("&", " and ")
+    return re.sub(r"[^a-z0-9]+", " ", ascii_name).strip()
+
+
+def select_ws_listing(source_ticker, fund_name, candidates):
+    """Pick exactly one Yahoo symbol matching the WS bare ticker + fund name.
+
+    Pure: takes raw Yahoo search hits. Raises ValueError with a user-safe
+    reason when no candidate or more than one candidate matches.
+    """
+    source = source_ticker.strip().upper() if isinstance(
+        source_ticker, str) else ""
+    fund_norm = normalize_listing_name(fund_name)
+    if not source or not fund_norm:
+        raise ValueError(
+            f"WS ticker {source or source_ticker!r} has no fund name to match")
+
+    matches = set()
+    for hit in candidates or []:
+        if not isinstance(hit, dict):
+            continue
+        raw_symbol = hit.get("symbol")
+        if not isinstance(raw_symbol, str):
+            continue
+        symbol = raw_symbol.strip().upper()
+        if not symbol:
+            continue
+        if "." in source:
+            if symbol != source:
+                continue
+        elif not (symbol == source or symbol.startswith(source + ".")):
+            continue
+        names = {
+            normalize_listing_name(hit.get("longname")),
+            normalize_listing_name(hit.get("shortname")),
+        }
+        if fund_norm in names:
+            matches.add(symbol)
+
+    if not matches:
+        raise ValueError(
+            f"WS ticker {source} matches no Yahoo listing for '{fund_name}'")
+    if len(matches) > 1:
+        raise ValueError(
+            f"WS ticker {source} matches multiple Yahoo listings: "
+            + ", ".join(sorted(matches)))
+    return next(iter(matches))
+
+
+def resolve_ws_ticker(source_ticker, fund_name):
+    """Search Yahoo for the WS bare ticker and return its unique listing."""
+    source = source_ticker.strip().upper() if isinstance(
+        source_ticker, str) else ""
+    hits = _search_raw(source, max_results=10)
+    return select_ws_listing(source, fund_name, hits)
 
 
 # ── Volume leaders — "what's hot today" sidebar tab ───────────────────
