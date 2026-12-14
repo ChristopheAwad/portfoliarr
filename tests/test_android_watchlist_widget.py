@@ -121,7 +121,9 @@ def test_provider_schedules_and_notifies():
     assert "ExistingPeriodicWorkPolicy.KEEP" in provider
     assert "onDisabled" in provider and "cancelUniqueWork" in provider
     assert "OneTimeWorkRequest" in provider
-    assert "ExistingWorkPolicy.REPLACE" in provider
+    assert "ExistingWorkPolicy.KEEP" in provider, \
+        "immediate refresh must coalesce (KEEP), not cancel a running fetch"
+    assert "ExistingWorkPolicy.REPLACE" not in provider
     assert WATCHLIST_REFRESH_ACTION in provider
     assert "notifyAppWidgetViewDataChanged" in provider
     assert WATCHLIST_LIST_REF in provider
@@ -150,7 +152,30 @@ def test_worker_uses_bearer_watchlist_and_never_cookie():
 def test_worker_clears_config_on_unauthorized():
     worker = code(f"{WIDGET}/WatchlistWidgetWorker.kt")
     assert "UnauthorizedException" in worker
-    assert "remove(" in worker
+    assert "clearTokenIfCurrent" in worker, \
+        "a revoked token is cleared generation-guarded, so a stale worker " \
+        "cannot clobber a newer config"
+    assert "store.remove(" not in worker, \
+        "the 401 path must not delete the whole widget config"
+
+
+def test_worker_prunes_orphans_and_honours_stop():
+    worker = code(f"{WIDGET}/WatchlistWidgetWorker.kt")
+    assert "removeOrphans" in worker, \
+        "ids the launcher no longer hosts must be pruned on each pass"
+    assert "isStopped" in worker, \
+        "a stopped worker must not write results into the store"
+
+
+def test_factory_uses_the_payload_parser():
+    factory = code(f"{WIDGET}/WatchlistWidgetFactory.kt")
+    assert "WatchlistPayload" in factory, \
+        "rows must come from the shared WatchlistPayload parser"
+    combined = factory + code(f"{WIDGET}/WatchlistWidgetRenderer.kt")
+    assert "truncatedCount" in combined, \
+        "the over-cap remainder must surface as a footer, not vanish"
+    assert "getLoadingView" in factory, \
+        "the loading view must be overridden while rows are (re)built"
 
 
 def test_factory_reads_only_cache():
@@ -203,6 +228,30 @@ def test_no_secret_logging_in_watchlist_code():
     for path in (ROOT / WIDGET).glob("Watchlist*.kt"):
         assert "Log." not in path.read_text(), \
             f"{path.name} logs; the widget code must never log credentials"
+
+
+def test_fetch_watchlist_body_presents_bearer_only():
+    api = code(f"{WIDGET}/WidgetApi.kt")
+    start = api.index("fun fetchWatchlist")
+    body = api[start:]
+    nxt = re.search(r"\n\s+(?:private\s+)?fun\s", body[1:])
+    if nxt is not None:
+        body = body[:nxt.start() + 1]
+    assert "Cookie" not in body, "fetchWatchlist must never present the session cookie"
+    assert "Authorization" in body
+    assert "Bearer" in body or "BEARER_PREFIX" in body
+
+
+def test_config_passes_replace_token_id():
+    config = code(f"{WIDGET}/WatchlistWidgetConfigActivity.kt")
+    assert "secretOrigin" in config, \
+        "reconnect must compare the saved secret's origin before replacing"
+    assert "replaceId" in config, \
+        "at the cap the connect screen must offer token replacement"
+    assert "createWatchlistToken(url, cookie, replaceId)" in config
+    api = code(f"{WIDGET}/WidgetApi.kt")
+    assert "replaceTokenId" in api
+    assert "replace_token_id" in api
 
 
 def test_watchlist_strings_exist_and_are_ascii():

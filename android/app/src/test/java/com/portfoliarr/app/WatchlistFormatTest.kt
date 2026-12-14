@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 /**
  * JVM tests for the watchlist widget's pure presentation helpers (#59).
@@ -31,6 +32,35 @@ class WatchlistFormatTest {
     @Test
     fun changePercentIsEmptyWhenThereIsNoBase() {
         assertEquals("", WatchlistFormat.changePercentText(null))
+    }
+
+    @Test
+    fun percentIsNeverGroupedAndNegativeZeroIsNormalized() {
+        assertEquals("+1234.50%", WatchlistFormat.changePercentText(1234.5))
+        assertEquals("-1234.50%", WatchlistFormat.changePercentText(-1234.5))
+        assertEquals("+0.00%", WatchlistFormat.changePercentText(-0.0))
+        assertTrue(WatchlistFormat.isUp(-0.0))
+    }
+
+    @Test
+    fun roundsHalfUpAtTheBoundary() {
+        assertEquals("0.13 USD", WatchlistFormat.priceText(0.125, "USD"))
+        assertEquals("+0.13%", WatchlistFormat.changePercentText(0.125))
+    }
+
+    @Test
+    fun germanDefaultLocaleDoesNotChangeUsFormatting() {
+        val original = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals(
+                "12,345.60 USD",
+                WatchlistFormat.priceText(12345.6, "USD"),
+            )
+            assertEquals("+1234.50%", WatchlistFormat.changePercentText(1234.5))
+        } finally {
+            Locale.setDefault(original)
+        }
     }
 
     @Test

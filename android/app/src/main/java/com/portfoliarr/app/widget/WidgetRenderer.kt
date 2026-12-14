@@ -35,11 +35,14 @@ object WidgetRenderer {
         val origin = if (serverUrl.isNullOrBlank()) "" else {
             StartGate.normalizeOrigin(serverUrl)
         }
+        // One locked snapshot per paint: token, origin, payload, and the
+        // timestamps below can never come from different config generations.
+        val widgetSnapshot = store.snapshot(appWidgetId)
         // A token is only usable for the server it was issued for: a
         // repointed app must show "connect", never replay the old token.
-        val hasToken = hasServer && store.origin(appWidgetId) == origin &&
-            !store.token(appWidgetId).isNullOrEmpty()
-        val payloadJson = store.payload(appWidgetId)
+        val hasToken = hasServer && widgetSnapshot.origin == origin &&
+            !widgetSnapshot.token.isNullOrEmpty()
+        val payloadJson = widgetSnapshot.payload
         // Re-validate the CACHE, not just the last response: an old build may
         // have stored a partial payload that must never be painted as fresh.
         val summary = WidgetSummary.readPayload(payloadJson)
@@ -60,15 +63,15 @@ object WidgetRenderer {
             WidgetStatus.NO_TOKEN -> showMessage(
                 context, views, wide, context.getString(R.string.widget_no_token))
             WidgetStatus.NO_DATA -> if (payloadJson != null ||
-                store.attemptFailed(appWidgetId)) {
+                widgetSnapshot.attemptFailed) {
                 // No complete snapshot: either a legacy/partial cache or a
                 // failed first refresh. Show the truth, not numbers.
-                showUnavailable(context, views, wide, store, appWidgetId)
+                showUnavailable(context, views, wide, widgetSnapshot)
             } else {
                 showMessage(context, views, wide, "—")
             }
             WidgetStatus.READY -> try {
-                showData(context, views, wide, store, appWidgetId, summary!!)
+                showData(context, views, wide, widgetSnapshot, summary!!)
             } catch (e: Exception) {
                 // Painting must never crash the launcher.
                 showMessage(context, views, wide,
@@ -114,8 +117,7 @@ object WidgetRenderer {
         context: Context,
         views: RemoteViews,
         wide: Boolean,
-        store: WidgetStore,
-        appWidgetId: Int,
+        widgetSnapshot: WidgetStore.WidgetSnapshot,
         summary: WidgetSummary.Snapshot,
     ) {
         val totalValue = summary.totalValue
@@ -136,14 +138,14 @@ object WidgetRenderer {
             R.id.widget_asof,
             context.getString(
                 R.string.widget_asof,
-                WidgetFormat.formatAsOf(store.fetchedAt(appWidgetId))))
+                WidgetFormat.formatAsOf(widgetSnapshot.fetchedAt)))
         // A failed refresh keeps the last good numbers on screen and tints
         // the timestamp instead of blanking data the user already saw.
         views.setTextColor(
             R.id.widget_asof,
             ContextCompat.getColor(
                 context,
-                if (store.attemptFailed(appWidgetId)) R.color.widget_stale
+                if (widgetSnapshot.attemptFailed) R.color.widget_stale
                 else R.color.widget_text_muted))
 
         views.setViewVisibility(R.id.widget_day, View.VISIBLE)
@@ -160,8 +162,10 @@ object WidgetRenderer {
 
         if (wide) {
             views.setViewVisibility(R.id.widget_name, View.VISIBLE)
-            views.setTextViewText(
-                R.id.widget_name, store.portfolioName(appWidgetId) ?: "")
+            // Freshest name wins: the payload's own portfolio_name, then the
+            // name saved at connect time, then nothing.
+            val displayName = summary.portfolioName ?: widgetSnapshot.portfolioName ?: ""
+            views.setTextViewText(R.id.widget_name, displayName)
             views.setViewVisibility(R.id.widget_total, View.VISIBLE)
             views.setTextViewText(
                 R.id.widget_total,
@@ -185,8 +189,7 @@ object WidgetRenderer {
         context: Context,
         views: RemoteViews,
         wide: Boolean,
-        store: WidgetStore,
-        appWidgetId: Int,
+        widgetSnapshot: WidgetStore.WidgetSnapshot,
     ) {
         views.setTextViewTextSize(
             R.id.widget_value, TypedValue.COMPLEX_UNIT_SP, 11f)
@@ -198,7 +201,7 @@ object WidgetRenderer {
             views.setViewVisibility(R.id.widget_name, View.GONE)
             views.setViewVisibility(R.id.widget_total, View.GONE)
         }
-        val fetchedAt = store.fetchedAt(appWidgetId)
+        val fetchedAt = widgetSnapshot.fetchedAt
         if (fetchedAt > 0L) {
             views.setViewVisibility(R.id.widget_asof, View.VISIBLE)
             views.setTextViewText(

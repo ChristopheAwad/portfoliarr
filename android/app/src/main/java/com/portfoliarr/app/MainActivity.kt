@@ -88,6 +88,10 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
 
         // Saved URL, or straight to settings if there isn't a usable one.
+        // The strict SERVER check (private-host http rule) applies to NEW
+        // saves in Settings; an already-saved origin is grandfathered
+        // through the page check so an upgrade never bricks a working
+        // install. Changing the server in Settings re-validates strictly.
         val prefs = getSharedPreferences("portfoliarr", MODE_PRIVATE)
         val url = prefs.getString("server_url", null)
 
@@ -667,12 +671,15 @@ class MainActivity : AppCompatActivity() {
 
         // LAN WebView may only load http(s) URLs. A value saved before
         // validation existed (or edited outside the settings form) must
-        // never reach loadUrl — notably javascript: URLs.
-        fun isAllowedUrl(url: String): Boolean {
-            val lower = url.trim().lowercase()
-            if (lower.startsWith("javascript:")) return false
-            return lower.startsWith("http://") || lower.startsWith("https://")
-        }
+        // never reach loadUrl — notably javascript: URLs. This is the
+        // PAGE check (ServerUrl.isAllowedPageUrl): page loads are checked
+        // against the already-saved origin, so it carries no private-host
+        // restriction. POINTING the app at a new server is the stricter
+        // ServerUrl.isAllowedServerUrl, used where a server URL is saved
+        // (SettingsActivity). The cold-start gate in onCreate deliberately
+        // uses THIS page check, so an origin saved before the rule existed
+        // keeps working after an upgrade.
+        fun isAllowedUrl(url: String): Boolean = ServerUrl.isAllowedPageUrl(url)
     }
 
     // ── WebView factory ────────────────────────────────────────────────

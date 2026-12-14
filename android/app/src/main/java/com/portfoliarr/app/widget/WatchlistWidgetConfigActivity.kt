@@ -72,7 +72,15 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
             return
         }
 
-        val sessionValue = SecretStore(this).load()
+        // The saved session only counts for the server it was saved
+        // against: a repointed server_url must not spend a cookie minted
+        // for another origin. Checked BEFORE the secret is loaded.
+        val secretStore = SecretStore(this)
+        if (secretStore.secretOrigin() != StartGate.normalizeOrigin(serverUrl)) {
+            showBlocked(R.string.widget_config_no_session)
+            return
+        }
+        val sessionValue = secretStore.load()
         if (sessionValue.isNullOrBlank()) {
             showBlocked(R.string.widget_config_no_session)
             return
@@ -97,28 +105,40 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
         val url = serverUrl ?: return
         val cookie = cookieHeader ?: return
 
+        // Replacing this widget's own previous token (if any) keeps the
+        // server's per-user token cap from rejecting a reconnect.
+        val replaceId = WidgetStore(this).tokenId(appWidgetId).takeIf { it > 0 }
+
         connect.isEnabled = false
         retry.visibility = View.GONE
         status.setText(R.string.widget_watchlist_config_loading)
         Thread {
             try {
-                val created = WidgetApi.createWatchlistToken(url, cookie)
+                val created = WidgetApi.createWatchlistToken(url, cookie, replaceId)
+                // Persist on this background thread first: saveConfig commits
+                // synchronously, so the token is durable before the UI is
+                // told the connect succeeded.
+                WidgetStore(this).saveConfig(
+                    appWidgetId,
+                    created.token,
+                    created.id,
+                    "Watchlist",
+                    StartGate.normalizeOrigin(url),
+                )
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    WidgetStore(this).saveConfig(
-                        appWidgetId,
-                        created.token,
-                        created.id,
-                        "Watchlist",
-                        StartGate.normalizeOrigin(url),
-                    )
-                    // The system does NOT call onUpdate after a config
-                    // screen closes; the first paint must be asked for.
-                    WatchlistWidgetProvider.refreshNow(this)
-                    val result = Intent().putExtra(
-                        AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
-                    setResult(Activity.RESULT_OK, result)
-                    finish()
+                    if (!isFinishing && !isDestroyed) {
+                        // The system does NOT call onUpdate after a config
+                        // screen closes; the first paint must be asked for.
+                        // Paint the cleared cache now too: a coalesced KEEP
+                        // refresh that already started only renders the ids
+                        // it captured, so this closes the new-widget gap.
+                        WatchlistWidgetRenderer.render(this, appWidgetId)
+                        WatchlistWidgetProvider.refreshNow(this)
+                        val result = Intent().putExtra(
+                            AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+                        setResult(Activity.RESULT_OK, result)
+                        finish()
+                    }
                 }
             } catch (e: WidgetApi.UnauthorizedException) {
                 runOnUiThread {
@@ -137,7 +157,11 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
             } catch (e: WidgetApi.ApiException) {
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                        status.setText(R.string.widget_config_error)
+                        if (e.code == 409) {
+                            status.setText(R.string.widget_token_limit_reached)
+                        } else {
+                            status.setText(R.string.widget_config_error)
+                        }
                         connect.isEnabled = true
                         retry.visibility = View.VISIBLE
                     }

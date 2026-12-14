@@ -135,7 +135,9 @@ def test_provider_handles_refresh_action():
     provider = code(f"{WIDGET}/PortfolioWidgetProvider.kt")
     assert WIDGET_REFRESH_ACTION in provider
     assert "OneTimeWorkRequest" in provider
-    assert "ExistingWorkPolicy.REPLACE" in provider
+    assert "ExistingWorkPolicy.KEEP" in provider, \
+        "immediate refresh must coalesce (KEEP), not cancel a running fetch"
+    assert "ExistingWorkPolicy.REPLACE" not in provider
 
 
 # ── The read path: bearer only, never the session cookie ─────────────────
@@ -153,8 +155,35 @@ def test_worker_uses_bearer_and_never_the_cookie():
 
 
 def test_widget_api_has_bounded_timeouts():
-    assert "15_000" in code(f"{WIDGET}/WidgetApi.kt"), \
+    api = code(f"{WIDGET}/WidgetApi.kt")
+    assert "15_000" in api, \
         "connect and read timeouts must be bounded"
+    assert re.search(r"connectTimeout\s*=\s*TIMEOUT_MS", api), \
+        "the connect timeout must use the shared bound"
+    assert re.search(r"readTimeout\s*=\s*TIMEOUT_MS", api), \
+        "the read timeout must use the shared bound"
+    assert re.search(
+        r"setInstanceFollowRedirects\(false\)|instanceFollowRedirects\s*=\s*false",
+        api,
+    ), "a redirect must never replay the bearer token to a new host"
+
+
+def _function_body(text, name):
+    start = text.index(f"fun {name}")
+    rest = text[start:]
+    nxt = re.search(r"\n\s+(?:private\s+)?fun\s", rest[1:])
+    return rest if nxt is None else rest[:nxt.start() + 1]
+
+
+def test_fetch_bodies_present_bearer_only_never_cookie():
+    api = code(f"{WIDGET}/WidgetApi.kt")
+    for name in ("fetchSummary", "fetchWatchlist"):
+        body = _function_body(api, name)
+        assert "Cookie" not in body, \
+            f"{name} must never present the session cookie"
+        assert "Authorization" in body, f"{name} must present a bearer credential"
+        assert "Bearer" in body or "BEARER_PREFIX" in body, \
+            f"{name} must build the Bearer header"
 
 
 # ── Connect screen: saved session, correct result hand-off, no logging ───
@@ -240,8 +269,19 @@ def test_worker_clears_config_on_unauthorized():
     worker = code(f"{WIDGET}/WidgetWorker.kt")
     assert "UnauthorizedException" in worker, \
         "a revoked token is a 401 and must not be retried forever"
-    assert "remove(" in worker, \
-        "a revoked token's config is cleared so the widget shows connect"
+    assert "clearTokenIfCurrent" in worker, \
+        "a revoked token is cleared generation-guarded, so a stale worker " \
+        "cannot clobber a newer config"
+    assert "store.remove(" not in worker, \
+        "the 401 path must not delete the whole widget config"
+
+
+def test_worker_prunes_orphans_and_honours_stop():
+    worker = code(f"{WIDGET}/WidgetWorker.kt")
+    assert "removeOrphans" in worker, \
+        "ids the launcher no longer hosts must be pruned on each pass"
+    assert "isStopped" in worker, \
+        "a stopped worker must not write results into the store"
 
 
 # ── Strings: every referenced widget string exists, ASCII only ───────────
@@ -265,5 +305,111 @@ def test_widget_read_path_is_origin_bound():
     combined = code(f"{WIDGET}/WidgetWorker.kt") + code(f"{WIDGET}/WidgetRenderer.kt")
     assert "normalizeOrigin" in combined, \
         "the server URL must be normalized before comparing origins"
-    assert ".origin(" in combined, \
+    assert "snapshot(" in combined, \
+        "worker and renderer must read one locked snapshot per widget"
+    assert ".origin" in combined, \
         "the stored token's origin must be compared before fetching or painting"
+
+
+# ── Backup exclusion: widget tokens never leave the device ───────────────
+
+def test_backup_rules_exclude_widget_prefs():
+    manifest = source(MANIFEST)
+    assert 'android:dataExtractionRules="@xml/data_extraction_rules"' in manifest
+    assert 'android:fullBackupContent="@xml/backup_rules"' in manifest
+    assert 'android:allowBackup="true"' in manifest
+    for name in ("backup_rules.xml", "data_extraction_rules.xml"):
+        xml = source(f"{RES}/xml/{name}")
+        assert "portfoliarr_widget.xml" in xml, f"{name} must exclude the widget prefs"
+        assert "<exclude" in xml, f"{name} must carry an exclude rule"
+
+
+# ── ServerUrl: the pure URL policy both activities delegate to ───────────
+
+def test_server_url_policy_is_pure_and_delegated():
+    path = f"{KOTLIN}/ServerUrl.kt"
+    assert (ROOT / path).is_file(), "ServerUrl.kt must exist"
+    policy = code(path)
+    for name in ("isAllowedServerUrl", "isAllowedPageUrl", "isPrivateOrLocalHost"):
+        assert name in policy, f"ServerUrl must define {name}"
+    assert "import android" not in policy, "ServerUrl must stay JVM-pure"
+    settings = code(f"{KOTLIN}/SettingsActivity.kt")
+    assert "isAllowedServerUrl" in settings, \
+        "the settings form must validate with the strict server rule"
+    main = code(f"{KOTLIN}/MainActivity.kt")
+    assert "isAllowedPageUrl" in main, \
+        "the WebView page check must delegate to the page rule"
+
+
+# ── Store: locked, generation-guarded ────────────────────────────────────
+
+def test_widget_store_is_locked_and_guarded():
+    store = code(f"{WIDGET}/WidgetStore.kt")
+    assert "companion object" in store
+    assert "LOCK" in store, "concurrent worker/provider writes must be locked"
+    assert "clearTokenIfCurrent" in store, "the guarded clear must be defined"
+    assert "PREFS_NAME" in store
+
+
+# ── Build: org.json is a test-only dependency, fixture path is wired ─────
+
+def test_org_json_is_a_test_only_dependency():
+    toml = source(TOML)
+    assert re.search(r'^orgJson\s*=\s*"20240303"$', toml, re.MULTILINE), \
+        "org.json must be pinned to 20240303"
+    assert re.search(
+        r'^org-json\s*=\s*\{[^}]*module\s*=\s*"org\.json:json"',
+        toml, re.MULTILINE,
+    ), "libs.versions.toml must declare the org-json library alias"
+    gradle = source(GRADLE)
+    assert "testImplementation(libs.org.json)" in gradle
+    assert "implementation(libs.org.json)" not in gradle, \
+        "org.json ships with Android; it is needed on the JVM for tests only"
+    assert "widgetFixturePath" in gradle, \
+        "the JVM contract test must be handed the shared summary fixture"
+    assert "widget_summary.json" in gradle
+
+
+def test_new_jvm_suites_exist_and_stay_pure():
+    for rel in (
+        "ServerUrlTest.kt",
+        "widget/WidgetStoreTest.kt",
+        "widget/WatchlistPayloadTest.kt",
+        "widget/WidgetSummaryContractTest.kt",
+    ):
+        suite_path = f"{TEST_SRC}/{rel}"
+        assert (ROOT / suite_path).is_file(), f"{rel} is missing"
+        assert "android." not in code(suite_path), \
+            f"{rel} must run on a plain JVM"
+
+
+# ── Config: origin-checked replace at the token cap ──────────────────────
+
+def test_config_passes_replace_token_id():
+    config = code(f"{WIDGET}/WidgetConfigActivity.kt")
+    assert "secretOrigin" in config, \
+        "reconnect must compare the saved secret's origin before replacing"
+    assert "replaceId" in config, \
+        "at the cap the connect screen must offer token replacement"
+    assert "createToken(url, cookie, portfolio.id, replaceId)" in config
+    api = code(f"{WIDGET}/WidgetApi.kt")
+    assert "replaceTokenId" in api
+    assert "replace_token_id" in api
+
+
+# ── Strings: the two new messages, ASCII only ────────────────────────────
+
+def test_new_widget_strings_exist_and_are_ascii():
+    strings = source(f"{RES}/values/strings.xml")
+    expected = {
+        "widget_token_limit_reached":
+            "Widget limit reached. Revoke a widget in Preferences, then try again.",
+        "server_url_invalid_private_http":
+            "Use an https address, or an http address on your own network.",
+    }
+    for name, text in expected.items():
+        assert f'name="{name}"' in strings, f"strings.xml is missing {name}"
+        assert text in strings, f"strings.xml text for {name} drifted"
+        for line in strings.splitlines():
+            if f'name="{name}"' in line:
+                line.encode("ascii")  # raises on non-ASCII

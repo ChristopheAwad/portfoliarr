@@ -11,7 +11,6 @@ import androidx.core.content.ContextCompat
 import com.portfoliarr.app.MainActivity
 import com.portfoliarr.app.R
 import com.portfoliarr.app.StartGate
-import org.json.JSONObject
 
 /**
  * Paints the watchlist widget's main RemoteViews (#59).
@@ -37,9 +36,12 @@ object WatchlistWidgetRenderer {
         val origin = if (serverUrl.isNullOrBlank()) "" else {
             StartGate.normalizeOrigin(serverUrl)
         }
-        val hasToken = hasServer && store.origin(appWidgetId) == origin &&
-            !store.token(appWidgetId).isNullOrEmpty()
-        val payloadJson = store.payload(appWidgetId)
+        // One locked snapshot per paint, so the token check, the cached
+        // payload, and the timestamps can never span two config generations.
+        val widgetSnapshot = store.snapshot(appWidgetId)
+        val hasToken = hasServer && widgetSnapshot.origin == origin &&
+            !widgetSnapshot.token.isNullOrEmpty()
+        val payloadJson = widgetSnapshot.payload
         val status = WidgetFormat.status(hasServer, hasToken, payloadJson != null)
 
         val views = RemoteViews(
@@ -55,7 +57,7 @@ object WatchlistWidgetRenderer {
                 context, views, context.getString(R.string.widget_no_token))
             WidgetStatus.NO_DATA -> showMessage(context, views, "—")
             WidgetStatus.READY -> try {
-                showData(context, views, store, appWidgetId, payloadJson!!)
+                showData(context, views, widgetSnapshot, appWidgetId, payloadJson!!)
             } catch (e: Exception) {
                 // A cached payload that cannot be parsed is treated like a
                 // failed refresh: tell the truth, never crash the launcher.
@@ -95,13 +97,14 @@ object WatchlistWidgetRenderer {
     private fun showData(
         context: Context,
         views: RemoteViews,
-        store: WidgetStore,
+        widgetSnapshot: WidgetStore.WidgetSnapshot,
         appWidgetId: Int,
         payloadJson: String,
     ) {
-        val json = JSONObject(payloadJson)
-        val symbols = json.optJSONArray("symbols")
-        if (symbols == null || symbols.length() == 0) {
+        // Same parser the worker validation uses: one source of truth, so a
+        // legacy malformed cache can never paint list chrome with no rows.
+        val payload = WatchlistPayload.parse(payloadJson)
+        if (payload == null || payload.rows.isEmpty()) {
             showMessage(context, views,
                 context.getString(R.string.widget_watchlist_empty))
             return
@@ -124,14 +127,14 @@ object WatchlistWidgetRenderer {
             R.id.widget_watchlist_asof,
             context.getString(
                 R.string.widget_asof,
-                WidgetFormat.formatAsOf(store.fetchedAt(appWidgetId))))
+                WidgetFormat.formatAsOf(widgetSnapshot.fetchedAt)))
         // A failed refresh keeps the last good list and tints the timestamp
         // instead of blanking data the user already saw.
         views.setTextColor(
             R.id.widget_watchlist_asof,
             ContextCompat.getColor(
                 context,
-                if (store.attemptFailed(appWidgetId)) R.color.widget_stale
+                if (widgetSnapshot.attemptFailed) R.color.widget_stale
                 else R.color.widget_text_muted))
     }
 
