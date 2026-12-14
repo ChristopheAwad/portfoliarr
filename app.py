@@ -4457,7 +4457,7 @@ def _derive_fx_rates_for_rows(rows, quotes):
     """
     memo = {}
     for row in rows:
-        if row["error"] is not None:
+        if row.get("skipped") or row["error"] is not None:
             continue
         quote = quotes[row["ticker"]]
         if quote is None:
@@ -5104,6 +5104,11 @@ _WS_FORMAT_ERROR = (
     "expected WS format: TICKER - ISSUER - FUND NAME: Bought QTY shares "
     "at $PRICE per share (executed at YYYY-MM-DD)"
 )
+_WS_NON_TRADE_RE = re.compile(
+    r"^(?:Money transfer (?:into|out of) the account|Deposit|Withdrawal)"
+    r"(?: \(executed at \d{4}-\d{2}-\d{2}\))?$",
+    re.IGNORECASE,
+)
 
 
 def _new_import_row(line_no, line):
@@ -5228,6 +5233,14 @@ def _parse_ws_import_rows(text):
         row = _new_import_row(line_no, line)
         rows.append(row)
 
+        # Cash-account activity can appear in the same pasted field. It is
+        # not a security trade, so keep the line visible as skipped instead
+        # of flagging it as a broken transaction.
+        if _WS_NON_TRADE_RE.fullmatch(line):
+            row["skipped"] = True
+            row["skip_reason"] = "non-transaction line"
+            continue
+
         # Split at the LAST ": " before matching the fixed sentence tail.
         # A greedy regex head followed by a free-form date is quadratic on
         # long malformed lines; rpartition is linear and still preserves
@@ -5248,7 +5261,7 @@ def _parse_ws_import_rows(text):
             continue
 
         row["ticker"] = ticker.upper()
-        row["_ws_fund_name"] = fund_name
+        row["_ws_name_parts"] = (issuer, fund_name)
 
         action = match.group("action")
         if action == "Sold":
@@ -5296,8 +5309,9 @@ def parse_import_text(text, fmt="tsv"):
       * a broken row: error="<human-readable reason>" — partial fields stay
     Both shapes carry "line" and "raw". Broken rows are DATA, never
     exceptions: one bad line must not abort the batch. WS rows also carry
-    private `_ws_fund_name` for the resolver; `_resolve_ws_rows` removes it
-    before any response is serialized.
+    private `_ws_name_parts` for the resolver; `_resolve_ws_rows` removes it
+    before any response is serialized. Known account-activity lines in WS
+    input (deposits/transfers) carry skipped=True and no error.
     """
     if fmt == "tsv":
         return _parse_tsv_import_rows(text)
@@ -5334,24 +5348,24 @@ def _resolve_ws_rows(rows):
     """Resolve WS source tickers to unique Yahoo listings.
 
     Returns the set of line numbers whose resolution failed. Memoizes by
-    (uppercased source ticker, raw fund name) per request, caching both
-    successes and failures. Removes `_ws_fund_name` from every WS row on
-    every path so it never leaks into a response or database call. TSV
-    rows are untouched and return an empty failure set.
+    (uppercased source ticker, description parts) per request, caching both
+    successes and failures. Removes `_ws_name_parts` from every WS row on
+    every path so it never leaks into a response or database call. Skipped
+    rows and TSV rows are untouched and return an empty failure set.
     """
     failed_lines = set()
     memo = {}
     for row in rows:
-        if "_ws_fund_name" not in row:
+        if row.get("skipped") or "_ws_name_parts" not in row:
             continue
         source = row["ticker"]
-        fund_name = row.pop("_ws_fund_name")
+        name_parts = row.pop("_ws_name_parts")
         if row["error"] is not None:
             continue
-        key = (source, fund_name)
+        key = (source, name_parts)
         if key not in memo:
             try:
-                memo[key] = (resolve_ws_ticker(source, fund_name), None)
+                memo[key] = (resolve_ws_ticker(source, name_parts), None)
             except ValueError as exc:
                 memo[key] = (None, str(exc) or (
                     f"could not resolve WS ticker {source} to a unique "
@@ -5387,7 +5401,8 @@ def _quote_unique_tickers(rows, include_failures=False):
     quotes = {}
     failures = []
     for row in rows:
-        if row["error"] is not None or row["ticker"] in quotes:
+        if (row.get("skipped") or row["error"] is not None
+                or row["ticker"] in quotes):
             continue
         try:
             quotes[row["ticker"]] = get_quote(row["ticker"])
@@ -5422,7 +5437,7 @@ def mark_import_duplicates(rows, existing):
     count = 0
     for row in rows:
         row["duplicate"] = False
-        if row["error"] is not None:
+        if row.get("skipped") or row["error"] is not None:
             continue
         for tx in existing:
             if (tx["ticker"] == row["ticker"]
@@ -5466,6 +5481,8 @@ def import_preview():
 
     reasons = set()
     for row in rows:
+        if row.get("skipped"):
+            continue  # cash-account line, not a trade
         if row["error"] is not None:
             reasons.add(
                 "unquotable" if row["line"] in resolution_failed_lines
@@ -5489,12 +5506,16 @@ def import_preview():
     duplicate_count = mark_import_duplicates(
         rows, db.get_transactions(g.portfolio_id))
 
-    valid_count = sum(1 for row in rows if row["error"] is None)
+    skipped_count = sum(1 for row in rows if row.get("skipped"))
+    valid_count = sum(1 for row in rows
+                      if not row.get("skipped") and row["error"] is None)
+    invalid_count = len(rows) - valid_count - skipped_count
     _record_import_outcome(valid_count, reasons)
     return jsonify({
         "rows": rows,
         "valid_count": valid_count,
-        "invalid_count": len(rows) - valid_count,
+        "invalid_count": invalid_count,
+        "skipped_count": skipped_count,
         "duplicate_count": duplicate_count,
     })
 
@@ -5536,6 +5557,8 @@ def import_commit():
     failed = []
     reasons = set()
     for row in rows:
+        if row.get("skipped"):
+            continue
         if row["error"] is not None:
             reasons.add(
                 "unquotable" if row["line"] in resolution_failed_lines

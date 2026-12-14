@@ -28,6 +28,16 @@ SAMPLE = (
     "(executed at 2026-10-05)"
 )
 FUND = "Avantis CIBC All-equity Asset Allocation ETF"
+CAGE_PARTS = ("CIBC Asset Management Inc.", FUND)
+FBTC = (
+    "FBTC - Fidelity Advantage Bitcoin ETF - Series L: Bought 1.9503 "
+    "shares at $35.89 per share (executed at 2026-09-14)"
+)
+CGL_C = (
+    "CGL.C - BlackRock Asset Management Canada Limited - iShares Gold "
+    "Bullion ETF: Bought 0.4019 shares at $49.76 per share "
+    "(executed at 2026-09-14)"
+)
 
 LEDGER_JS = Path("static/js/ledger.js").read_text()
 LEDGER_HTML = Path("templates/ledger.html").read_text()
@@ -94,7 +104,7 @@ def test_parse_ws_sample():
         "qty": 0.9167,
         "transaction_type": "BUY",
         "error": None,
-        "_ws_fund_name": FUND,
+        "_ws_name_parts": CAGE_PARTS,
     }
 
 
@@ -139,8 +149,50 @@ def test_parse_ws_preserves_extra_separator_and_colon_in_fund_name():
         "at $10 per share (executed at 2026-10-05)"
     )
     (row,) = app_module.parse_import_text(text, "ws")
-    assert row["_ws_fund_name"] == "Avantis: All-Equity - Asset ETF"
+    assert row["_ws_name_parts"] == (
+        "Issuer", "Avantis: All-Equity - Asset ETF")
     assert row["error"] is None
+
+
+def test_parse_ws_fbtc_preserves_all_description_parts():
+    (row,) = app_module.parse_import_text(FBTC, "ws")
+    assert row["ticker"] == "FBTC"
+    assert row["_ws_name_parts"] == (
+        "Fidelity Advantage Bitcoin ETF", "Series L")
+    assert row["price"] == 35.89
+    assert row["qty"] == 1.9503
+    assert row["transaction_date"] == "2026-09-14"
+
+
+def test_parse_ws_dotted_ticker_preserves_parts():
+    (row,) = app_module.parse_import_text(CGL_C, "ws")
+    assert row["ticker"] == "CGL.C"
+    assert row["_ws_name_parts"] == (
+        "BlackRock Asset Management Canada Limited",
+        "iShares Gold Bullion ETF",
+    )
+    assert row["error"] is None
+
+
+@pytest.mark.parametrize("line", [
+    "Money transfer into the account (executed at 2026-09-16)",
+    "Deposit",
+    "Deposit (executed at 2026-09-16)",
+    "Withdrawal",
+    "Money transfer out of the account (executed at 2026-09-16)",
+])
+def test_parse_ws_skips_known_account_activity_lines(line):
+    (row,) = app_module.parse_import_text(line, "ws")
+    assert row["skipped"] is True
+    assert row["skip_reason"] == "non-transaction line"
+    assert row["error"] is None
+    assert row["ticker"] is None
+
+
+def test_parse_ws_unknown_text_is_not_skipped():
+    (row,) = app_module.parse_import_text("Some random note", "ws")
+    assert row.get("skipped") is not True
+    assert row["error"] is not None
 
 
 @pytest.mark.parametrize("text", [
@@ -266,7 +318,7 @@ def test_cross_format_texts_fail_as_rows_not_exceptions():
 
 def test_preview_ws_sample_resolves_ticker_and_writes_nothing(
         client, fake_market, fake_resolver):
-    fake_resolver["results"][("CAGE", FUND)] = "CAGE.TO"
+    fake_resolver["results"][("CAGE", CAGE_PARTS)] = "CAGE.TO"
     fake_market.quotes["CAGE.TO"] = make_quote("CAGE.TO", currency="CAD")
 
     res = client.post("/api/transactions/import/preview",
@@ -284,14 +336,14 @@ def test_preview_ws_sample_resolves_ticker_and_writes_nothing(
     assert row["transaction_type"] == "BUY"
     assert row["currency"] == "CAD"
     assert row["fx_rate"] == 1.0
-    assert "_ws_fund_name" not in row
-    assert fake_resolver["calls"] == [("CAGE", FUND)]
+    assert "_ws_name_parts" not in row
+    assert fake_resolver["calls"] == [("CAGE", CAGE_PARTS)]
     assert db.get_transactions(1) == []
 
 
 def test_commit_ws_sample_stores_resolved_row(
         client, fake_market, fake_resolver):
-    fake_resolver["results"][("CAGE", FUND)] = "CAGE.TO"
+    fake_resolver["results"][("CAGE", CAGE_PARTS)] = "CAGE.TO"
     fake_market.quotes["CAGE.TO"] = make_quote("CAGE.TO", currency="CAD")
 
     res = client.post("/api/transactions/import/commit",
@@ -355,10 +407,14 @@ def test_cross_format_requests_return_row_errors(client, fake_market):
 
 def test_mixed_ws_batch_is_best_effort_in_preview_and_commit(
         client, fake_market, fake_resolver):
-    fake_resolver["results"][("CAGE", FUND)] = "CAGE.TO"
-    fake_resolver["results"][("BROKEN", "Missing Fund")] = ValueError(
+    fake_resolver["results"][("CAGE", CAGE_PARTS)] = "CAGE.TO"
+    fake_resolver["results"][
+        ("BROKEN", ("Some Issuer", "Missing Fund"))
+    ] = ValueError(
         "WS ticker BROKEN matches no Yahoo listing for 'Missing Fund'")
-    fake_resolver["results"][("GONE", "Gone Fund")] = "GONE.TO"
+    fake_resolver["results"][
+        ("GONE", ("Some Issuer", "Gone Fund"))
+    ] = "GONE.TO"
     fake_market.quotes["CAGE.TO"] = make_quote("CAGE.TO", currency="CAD")
 
     text = "\n".join([
@@ -380,7 +436,7 @@ def test_mixed_ws_batch_is_best_effort_in_preview_and_commit(
     assert pbody["rows"][2]["error"] is not None
     assert "BROKEN" in pbody["rows"][3]["error"]
     assert pbody["rows"][4]["error"] == "unknown or unquotable ticker"
-    assert all("_ws_fund_name" not in row for row in pbody["rows"])
+    assert all("_ws_name_parts" not in row for row in pbody["rows"])
     assert db.get_transactions(1) == []
 
     commit = client.post("/api/transactions/import/commit",
@@ -389,13 +445,44 @@ def test_mixed_ws_batch_is_best_effort_in_preview_and_commit(
     assert commit.status_code == 200
     assert cbody["imported"] == 1
     assert len(cbody["failed"]) == 4
-    assert all("_ws_fund_name" not in row for row in cbody["failed"])
+    assert all("_ws_name_parts" not in row for row in cbody["failed"])
+    assert [tx["ticker"] for tx in db.get_transactions(1)] == ["CAGE.TO"]
+
+
+def test_preview_and_commit_skip_account_activity_lines(
+        client, fake_market, fake_resolver):
+    fake_resolver["results"][("CAGE", CAGE_PARTS)] = "CAGE.TO"
+    fake_market.quotes["CAGE.TO"] = make_quote("CAGE.TO", currency="CAD")
+    text = "\n".join([
+        "Money transfer into the account (executed at 2026-09-16)",
+        "Deposit",
+        SAMPLE,
+    ])
+
+    preview = client.post("/api/transactions/import/preview",
+                          json={"text": text, "format": "ws"})
+    body = preview.get_json()
+    assert preview.status_code == 200
+    assert body["valid_count"] == 1
+    assert body["invalid_count"] == 0
+    assert body["skipped_count"] == 2
+    assert len(body["rows"]) == 3
+    assert body["rows"][0]["skipped"] is True
+    assert body["rows"][0]["duplicate"] is False
+    assert body["rows"][1]["skipped"] is True
+    assert body["rows"][2]["error"] is None
+    assert all("_ws_name_parts" not in row for row in body["rows"])
+    assert db.get_transactions(1) == []
+
+    commit = client.post("/api/transactions/import/commit",
+                         json={"text": text, "format": "ws"})
+    assert commit.get_json() == {"imported": 1, "failed": []}
     assert [tx["ticker"] for tx in db.get_transactions(1)] == ["CAGE.TO"]
 
 
 def test_preview_duplicate_matches_resolved_ticker(
         client, fake_market, fake_resolver):
-    fake_resolver["results"][("CAGE", FUND)] = "CAGE.TO"
+    fake_resolver["results"][("CAGE", CAGE_PARTS)] = "CAGE.TO"
     fake_market.quotes["CAGE.TO"] = make_quote("CAGE.TO", currency="CAD")
     db.add_transaction("CAGE.TO", "2026-10-05", 23.17, 0.9167, "CAD",
                        "BUY", 1.0, fee=None, portfolio_id=1)
@@ -409,22 +496,25 @@ def test_preview_duplicate_matches_resolved_ticker(
 
 def test_repeated_pair_resolves_once_per_request(
         client, fake_market, fake_resolver):
-    fake_resolver["results"][("CAGE", FUND)] = "CAGE.TO"
+    fake_resolver["results"][("CAGE", CAGE_PARTS)] = "CAGE.TO"
     fake_market.quotes["CAGE.TO"] = make_quote("CAGE.TO", currency="CAD")
     text = SAMPLE + "\n" + SAMPLE
 
     client.post("/api/transactions/import/preview",
                 json={"text": text, "format": "ws"})
-    assert fake_resolver["calls"] == [("CAGE", FUND)]
+    assert fake_resolver["calls"] == [("CAGE", CAGE_PARTS)]
 
     client.post("/api/transactions/import/commit",
                 json={"text": text, "format": "ws"})
-    assert fake_resolver["calls"] == [("CAGE", FUND), ("CAGE", FUND)]
+    assert fake_resolver["calls"] == [
+        ("CAGE", CAGE_PARTS), ("CAGE", CAGE_PARTS)]
 
 
 def test_repeated_failing_pair_resolves_once_per_request(
         client, fake_resolver):
-    fake_resolver["results"][("BROKEN", "Missing Fund")] = ValueError(
+    fake_resolver["results"][
+        ("BROKEN", ("Some Issuer", "Missing Fund"))
+    ] = ValueError(
         "WS ticker BROKEN matches no Yahoo listing for 'Missing Fund'")
     text = ws_line("BROKEN", fund="Missing Fund") + "\n" + \
         ws_line("BROKEN", fund="Missing Fund")
@@ -434,7 +524,8 @@ def test_repeated_failing_pair_resolves_once_per_request(
     body = res.get_json()
     assert body["valid_count"] == 0
     assert body["invalid_count"] == 2
-    assert fake_resolver["calls"] == [("BROKEN", "Missing Fund")]
+    assert fake_resolver["calls"] == [
+        ("BROKEN", ("Some Issuer", "Missing Fund"))]
 
 
 def test_empty_value_error_uses_fixed_message(monkeypatch):
@@ -443,17 +534,18 @@ def test_empty_value_error_uses_fixed_message(monkeypatch):
 
     monkeypatch.setattr(app_module, "resolve_ws_ticker", fail_resolution)
     rows = [{
-        "line": 1, "ticker": "CAGE", "error": None, "_ws_fund_name": FUND,
+        "line": 1, "ticker": "CAGE", "error": None,
+        "_ws_name_parts": CAGE_PARTS,
     }]
     failed = app_module._resolve_ws_rows(rows)
     assert failed == {1}
     assert "could not resolve WS ticker CAGE" in rows[0]["error"]
-    assert "_ws_fund_name" not in rows[0]
+    assert "_ws_name_parts" not in rows[0]
 
 
 def test_unexpected_resolver_error_uses_fixed_message(
         client, fake_resolver, caplog):
-    fake_resolver["results"][("CAGE", FUND)] = RuntimeError(
+    fake_resolver["results"][("CAGE", CAGE_PARTS)] = RuntimeError(
         "secret upstream detail")
     res = client.post("/api/transactions/import/preview",
                       json={"text": SAMPLE, "format": "ws"})
@@ -488,6 +580,8 @@ def test_import_js_sends_format_and_guards_stale_preview():
     assert "row.transaction_type" in LEDGER_JS
     assert "Line ${row.line}: BUY " not in LEDGER_JS
     assert "Possible Duplicate" in LEDGER_JS
+    assert "import-row-skipped" in LEDGER_JS
+    assert "skipped_count" in LEDGER_JS
 
 
 def test_import_format_has_base_and_phone_css():

@@ -1833,9 +1833,13 @@ function renderImportReport(payload, summaryText) {
 
     const summary = document.createElement("p");
     summary.className = "import-summary";
+    const skippedCount = payload.skipped_count || 0;
+    const skippedText = skippedCount > 0
+        ? `, ${skippedCount} skipped` : "";
     summary.textContent =
         summaryText ||
-        `${payload.valid_count} valid, ${payload.invalid_count} invalid`;
+        `${payload.valid_count} valid, ${payload.invalid_count} invalid` +
+        skippedText;
     importReportEl.append(summary);
 
     // #31: the possible-duplicate count line, bold red. `|| 0` guards the
@@ -1852,7 +1856,12 @@ function renderImportReport(payload, summaryText) {
 
     for (const row of payload.rows) {
         const line = document.createElement("p");
-        if (row.error !== null) {
+        if (row.skipped === true) {
+            line.className = "import-row-skipped";
+            line.textContent =
+                `Line ${row.line}: ${row.raw} — skipped (` +
+                `${row.skip_reason || "non-transaction line"})`;
+        } else if (row.error !== null) {
             line.className = "import-row-bad";
             line.textContent = `Line ${row.line}: ${row.raw} — ${row.error}`;
         } else {

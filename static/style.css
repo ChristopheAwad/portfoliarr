@@ -2271,6 +2271,10 @@ input[type="date"]::-moz-placeholder {
     color: var(--red-neg);
 }
 
+.import-row-skipped {
+    color: var(--text-secondary);
+}
+
 /* #31: possible duplicates are loud (bold red) but never block the
    import — the count line reads "Possible Duplicate: N rows", the tag
    sits inline on each flagged row. --red-neg is theme-aware. */

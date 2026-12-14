@@ -784,12 +784,15 @@ No backend change: derive it from the existing transaction payload.
 Add an explicit `WS` source format to the ledger importer beside the default
 tab-separated format. Each WS line has the sentence shape `TICKER - ISSUER -
 FUND NAME: Bought QTY shares at $PRICE per share (executed at YYYY-MM-DD)`.
-The server resolves the bare WS ticker to one Yahoo listing from the fund
-name, so `CAGE` in the sample maps to `CAGE.TO` instead of the unrelated US
-ticker `CAGE`; no match or multiple matches rejects the row with a clear
-reason, never a guess. Accept `Bought` only (`Sold` rows are rejected), keep
-per-row errors, and reuse the existing preview, quote, currency, date-based FX,
-duplicate-warning, and commit pipeline. Preview and commit accept
+The server resolves the bare WS ticker to one Yahoo listing from the
+description parts (issuer, fund name, or series), so `CAGE` maps to `CAGE.TO`,
+`FBTC - ... - Series L` maps to `FBTC.TO`, and dotted class ticker `CGL.C`
+maps to `CGL-C.TO`; no match or multiple unsafe matches rejects the row with a
+clear reason, never a guess. Accept `Bought` only (`Sold` rows are rejected),
+skip known cash-account activity lines such as deposits and transfers instead
+of flagging them as broken trades, keep per-row errors, and reuse the existing
+preview, quote, currency, date-based FX, duplicate-warning, and commit
+pipeline. Preview and commit accept
 `{"text": ..., "format": "tsv" | "ws"}` with missing format defaulting to
 `tsv`. The import panel gains a format selector with format-specific
 placeholder/hint copy and stale-preview guards across format changes.

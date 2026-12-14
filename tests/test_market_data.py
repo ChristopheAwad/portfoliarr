@@ -90,7 +90,8 @@ def fake_yf(monkeypatch):
         .quotes attribute the real library exposes after its fetch."""
         def __init__(self, query, max_results=8):
             calls.append(("search", query, max_results))
-            self.quotes = state["search"]
+            by_query = state.get("search_by_query") or {}
+            self.quotes = by_query.get(query, state["search"])
 
     class FakeYf:
         Ticker = FakeTicker
@@ -1171,7 +1172,8 @@ def test_select_ws_listing_rejects_wrong_listing_only():
 
 def test_select_ws_listing_rejects_ambiguous_exact_matches():
     candidates = [
-        WS_CAGE_HITS[1],
+        {"symbol": "CAGE", "longname":
+         "Avantis CIBC All-Equity Asset Allocation ETF", "shortname": None},
         {"symbol": "CAGE.NE", "longname":
          "Avantis CIBC All-Equity Asset Allocation ETF", "shortname": None},
     ]
@@ -1179,7 +1181,7 @@ def test_select_ws_listing_rejects_ambiguous_exact_matches():
         market_data.select_ws_listing(
             "CAGE", "Avantis CIBC All-equity Asset Allocation ETF",
             candidates)
-    assert "CAGE.TO" in str(exc.value)
+    assert "CAGE" in str(exc.value)
     assert "CAGE.NE" in str(exc.value)
 
 
@@ -1236,6 +1238,70 @@ def test_resolve_ws_ticker_queries_ticker_with_limit_ten(fake_yf):
     assert market_data.resolve_ws_ticker(
         " cage ", "Avantis CIBC All-equity Asset Allocation ETF") == "CAGE.TO"
     assert ("search", "CAGE", 10) in fake_yf.calls
+
+
+WS_FBTC_HITS = [
+    {"symbol": "FBTC", "shortname": "Fidelity Wise Origin Bitcoin Fu",
+     "longname": "Fidelity Wise Origin Bitcoin Trust"},
+    {"symbol": "FBTC.TO", "shortname": "FIDELITY ADVANTAGE BITCOIN ETF",
+     "longname": "Fidelity Advantage Bitcoin ETFTM"},
+    {"symbol": "FBTC-U.TO", "shortname": "FIDELITY ADVANTAGE BITCOIN ETF ",
+     "longname": "Fidelity Advantage Bitcoin ETFTM"},
+    {"symbol": "FBTCX", "shortname": "Fidelity Advisor Biotechnology",
+     "longname": "Fidelity Advisor Biotechnology C"},
+]
+
+WS_CGL_C_HITS = [
+    {"symbol": "CGL.TO", "shortname": "ISHARES GOLD BULLION ETF HDG",
+     "longname": "iShares Gold Bullion ETF (CAD-Hedged)"},
+    {"symbol": "CGLCF", "shortname": "Cassiar Gold Corp.",
+     "longname": "Cassiar Gold Corp."},
+    {"symbol": "CGL-C.TO", "shortname": "ISHARES GOLD BULLION ETF NON HD",
+     "longname": "iShares Gold Bullion ETF (Non-Hedged)"},
+    {"symbol": "CGL-C.NE", "shortname": "ISHARES GOLD BULLION ETF",
+     "longname": None},
+]
+
+
+def test_select_ws_listing_fbtc_matches_tsx_not_us_listing():
+    assert market_data.select_ws_listing(
+        "FBTC",
+        ("Fidelity Advantage Bitcoin ETF", "Series L"),
+        WS_FBTC_HITS,
+    ) == "FBTC.TO"
+
+
+def test_select_ws_listing_dotted_ticker_prefers_tsx_listing():
+    assert market_data.select_ws_listing(
+        "CGL.C",
+        ("BlackRock Asset Management Canada Limited",
+         "iShares Gold Bullion ETF"),
+        WS_CGL_C_HITS,
+    ) == "CGL-C.TO"
+
+
+def test_select_ws_listing_dotted_ticker_rejects_other_class():
+    with pytest.raises(ValueError):
+        market_data.select_ws_listing(
+            "CGL.C",
+            ("BlackRock Asset Management Canada Limited",
+             "iShares Gold Bullion ETF"),
+            [WS_CGL_C_HITS[0]],
+        )
+
+
+def test_resolve_ws_ticker_dotted_falls_back_to_hyphen_search(fake_yf):
+    fake_yf.state["search_by_query"] = {
+        "CGL.C": [],
+        "CGL-C": WS_CGL_C_HITS,
+    }
+    assert market_data.resolve_ws_ticker(
+        "CGL.C",
+        ("BlackRock Asset Management Canada Limited",
+         "iShares Gold Bullion ETF"),
+    ) == "CGL-C.TO"
+    assert ("search", "CGL.C", 10) in fake_yf.calls
+    assert ("search", "CGL-C", 10) in fake_yf.calls
 
 
 @pytest.mark.parametrize("source", ["", "   ", None, 0, b"CAGE"])
