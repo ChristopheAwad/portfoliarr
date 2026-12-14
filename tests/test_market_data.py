@@ -1141,6 +1141,9 @@ def test_normalize_listing_name_handles_case_hyphen_ampersand_punctuation():
     assert market_data.normalize_listing_name(
         "All-Equity & Income, Ltd.") == "all equity and income ltd"
     assert market_data.normalize_listing_name("  Équité  ") == "equite"
+    assert market_data.normalize_listing_name(
+        "Fidelity Advantage Bitcoin ETFTM") == \
+        "fidelity advantage bitcoin etf"
     assert market_data.normalize_listing_name(None) == ""
     assert market_data.normalize_listing_name(123) == ""
 
@@ -1269,6 +1272,14 @@ def test_select_ws_listing_fbtc_matches_tsx_not_us_listing():
         ("Fidelity Advantage Bitcoin ETF", "Series L"),
         WS_FBTC_HITS,
     ) == "FBTC.TO"
+    longname_only = {
+        "symbol": "FBTC.TO",
+        "shortname": None,
+        "longname": "Fidelity Advantage Bitcoin ETFTM",
+    }
+    assert market_data.select_ws_listing(
+        "FBTC", ("Fidelity Advantage Bitcoin ETF", "Series L"),
+        [longname_only]) == "FBTC.TO"
 
 
 def test_select_ws_listing_dotted_ticker_prefers_tsx_listing():
@@ -1288,6 +1299,33 @@ def test_select_ws_listing_dotted_ticker_rejects_other_class():
              "iShares Gold Bullion ETF"),
             [WS_CGL_C_HITS[0]],
         )
+
+
+def test_select_ws_listing_exact_plus_tsx_is_ambiguous():
+    hits = [
+        {"symbol": "SHOP", "longname": "Shopify Inc."},
+        {"symbol": "SHOP.TO", "longname": "Shopify Inc."},
+    ]
+    with pytest.raises(ValueError) as exc:
+        market_data.select_ws_listing(
+            "SHOP", ("Shopify Inc.",), hits)
+    assert "SHOP" in str(exc.value)
+    assert "SHOP.TO" in str(exc.value)
+
+
+def test_select_ws_listing_multiple_tsx_matches_is_ambiguous():
+    hits = [
+        {"symbol": "TEST-A.TO", "longname": "Test Fund"},
+        {"symbol": "TEST.A.TO", "longname": "Test Fund"},
+    ]
+    with pytest.raises(ValueError):
+        market_data.select_ws_listing("TEST.A", ("Test Fund",), hits)
+
+
+def test_resolve_ws_ticker_rejects_empty_description_without_search(fake_yf):
+    with pytest.raises(ValueError):
+        market_data.resolve_ws_ticker("CAGE", ("---", ""))
+    assert not any(call[0] == "search" for call in fake_yf.calls)
 
 
 def test_resolve_ws_ticker_dotted_falls_back_to_hyphen_search(fake_yf):

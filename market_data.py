@@ -1658,12 +1658,16 @@ def search_tickers(query, limit=8):
 
 # ── WS importer: ticker resolution ────────────────────────────────────
 #
-# A WS sentence carries a bare symbol plus the fund's description. A bare
-# symbol can be ambiguous on Yahoo (CAGE is a US ETF, while the CIBC fund
-# described in the line is CAGE.TO). Resolve by searching Yahoo for the
-# bare symbol, keeping listings based on that symbol, and requiring ONE
-# unique exact normalized-name match. No match or a tie is an error — the
-# importer never falls back to the possibly-wrong bare symbol.
+# A WS sentence carries a bare symbol plus description segments (issuer,
+# fund name, or series). A bare symbol can be ambiguous on Yahoo (CAGE is a
+# US ETF, while the CIBC fund described in the line is CAGE.TO). Resolve by
+# searching Yahoo for the bare symbol, keeping listings based on that symbol
+# (including dotted class forms such as CGL.C -> CGL-C.TO), and matching a
+# description segment by normalized equality or word-boundary prefix. A
+# single match wins; an exact symbol beside other matches is ambiguous;
+# otherwise a single TSX (.TO) match is preferred over other listings. No
+# match or an unresolved tie is an error — the importer never falls back to
+# the possibly-wrong bare symbol.
 
 def normalize_listing_name(name):
     """Normalize a fund/listing name for comparison."""
@@ -1728,7 +1732,7 @@ def select_ws_listing(source_ticker, name_parts, candidates):
     } - {""}
     if not source or not part_norms:
         raise ValueError(
-            f"WS ticker {source or source_ticker!r} has no fund name to match")
+            f"WS ticker {source or source_ticker!r} has no description to match")
 
     matches = set()
     for hit in candidates or []:
@@ -1775,6 +1779,10 @@ def resolve_ws_ticker(source_ticker, name_parts):
         source_ticker, str) else ""
     if not source:
         raise ValueError("WS ticker is required")
+    parts = _ws_description_parts(name_parts)
+    if not any(normalize_listing_name(part) for part in parts):
+        raise ValueError(
+            f"WS ticker {source} has no description to match")
     queries = [source]
     if "." in source:
         alt = source.replace(".", "-")

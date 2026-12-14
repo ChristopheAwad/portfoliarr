@@ -80,9 +80,9 @@ def fake_market(monkeypatch):
 def fake_resolver(monkeypatch):
     state = {"results": {}, "calls": []}
 
-    def resolve(source, fund_name):
-        state["calls"].append((source, fund_name))
-        result = state["results"][(source, fund_name)]
+    def resolve(source, name_parts):
+        state["calls"].append((source, name_parts))
+        result = state["results"][(source, name_parts)]
         if isinstance(result, Exception):
             raise result
         return result

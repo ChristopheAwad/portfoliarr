@@ -5457,13 +5457,15 @@ def import_preview():
 
     Body {"text": ..., "format": "tsv" | "ws"}; missing format means "tsv".
     Returns {"rows": [...], "valid_count": n, "invalid_count": m,
-    "duplicate_count": k}, where valid rows are decorated with their
-    yfinance-derived "currency", the date-derived "fx_rate" (the USDCAD
-    close on that row's own date) AND the boolean "duplicate" flag from
-    mark_import_duplicates — so the user sees exactly what commit will
-    store, conversion fact included, plus which rows already exist in
-    the ledger. The zero-writes rule is what makes the preview
-    trustworthy: the ledger is untouched, so previewing is always safe.
+    "skipped_count": s, "duplicate_count": k}, where valid rows are
+    decorated with their yfinance-derived "currency", the date-derived
+    "fx_rate" (the USDCAD close on that row's own date) AND the boolean
+    "duplicate" flag from mark_import_duplicates — so the user sees
+    exactly what commit will store, conversion fact included, plus which
+    rows already exist in the ledger. WS account-activity rows are counted
+    as skipped and excluded from valid/invalid. The zero-writes rule is
+    what makes the preview trustworthy: the ledger is untouched, so
+    previewing is always safe.
     """
     _start_telemetry_action("import_preview")
     text, fmt, error = _import_text_or_error()
