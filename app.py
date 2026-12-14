@@ -450,9 +450,8 @@ def require_authentication():
         session.clear()
 
     endpoint = request.endpoint
-    setup_mode = db.count_users() == 0
     if endpoint in AUTH_EXEMPT_ENDPOINTS:
-        if endpoint == "auth_setup" and not setup_mode:
+        if endpoint == "auth_setup" and db.count_users() != 0:
             # Setup exists only while empty: once an owner exists, the
             # page must never claim more data.
             return redirect(url_for("auth_login"))
@@ -941,7 +940,9 @@ def log_request_duration(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     response.headers["Referrer-Policy"] = "no-referrer"
-    if request.path.startswith("/api/telemetry/") or endpoint == "preferences_page":
+    if request.path.startswith("/api/telemetry/") or endpoint in (
+            "preferences_page", "widget_tokens_api", "widget_token_api",
+            "widget_summary", "widget_watchlist"):
         response.headers["Cache-Control"] = "no-store"
     bytes_sent = "-"
     if endpoint != "static":
@@ -2521,7 +2522,11 @@ def _portfolio_summary_data(portfolio_id, request_id):
                         minus sells recouped, each at ITS day's rate
         unpriced        tickers excluded from ALL sums: quote failed, FX
                         unavailable for a USD holding, or a currency the
-                        CAD display doesn't support
+                        CAD display doesn't support. A FLAT ticker (net
+                        qty ~0) needs no quote and is NOT unpriced: its
+                        realized cost still feeds cost_basis/total_gain —
+                        unless its transactions are in an unsupported
+                        currency, or its unrated USD cost has no live FX
         currency        "CAD" — declared so the frontend can label it
         holdings        the allocation donut's By Ticker slice: one
                         {ticker, value, weight} per priced ticker with a
@@ -2567,10 +2572,13 @@ def _portfolio_summary_data(portfolio_id, request_id):
     net_qty = {}
     cost_stored = {}
     cost_unrated = {}
+    unsupported_tx_currency = {}
     for tx in transactions:
         symbol = tx["ticker"]
         sign = 1 if tx["transaction_type"] == "BUY" else -1
         net_qty[symbol] = net_qty.get(symbol, 0) + sign * tx["qty"]
+        if tx["currency"] not in ("USD", "CAD"):
+            unsupported_tx_currency.setdefault(symbol, tx["currency"])
         if tx["currency"] == "USD" \
                 and not _usable_fx_rate(tx["fx_rate"]):
             cost_unrated[symbol] = (
@@ -2613,21 +2621,27 @@ def _portfolio_summary_data(portfolio_id, request_id):
             # leaves (on screen it's just absent from the totals).
             return symbol, None, type(exc).__name__
 
+    # Flat tickers need no quote (Pass 2 states their realized cost from
+    # ledger facts alone), so only open positions are fetched/logged.
+    fetch_symbols = [
+        symbol for symbol, held in net_qty.items()
+        if abs(held) > FLAT_QTY_TOL
+    ]
     quotes = {}
     quote_failures = []
-    if net_qty:
+    if fetch_symbols:
         with ThreadPoolExecutor(
-            max_workers=min(len(net_qty), 8)
+            max_workers=min(len(fetch_symbols), 8)
         ) as pool:
             for symbol, quote, error_type in pool.map(fetch_summary_quote,
-                                                      net_qty):
+                                                      fetch_symbols):
                 quotes[symbol] = quote
                 if error_type is not None:
                     quote_failures.append((symbol, error_type))
 
     _log_aggregate_degradation(
-        "market_quotes_degraded", "portfolio_summary", len(net_qty),
-        len(net_qty) - len(quote_failures), quote_failures,
+        "market_quotes_degraded", "portfolio_summary", len(fetch_symbols),
+        len(fetch_symbols) - len(quote_failures), quote_failures,
     )
 
     # ONE live USDCAD rate for the whole response — fetched only when
@@ -2636,11 +2650,17 @@ def _portfolio_summary_data(portfolio_id, request_id):
     # FX call at all. If the rate is unavailable, USD holdings join
     # "unpriced": without it there is no honest CAD number, and a fake
     # 1:1 rate would quietly misstate the whole portfolio.
+    def _snapped_unrated_cost(symbol):
+        value = cost_unrated.get(symbol, 0.0)
+        return 0.0 if abs(value) <= FLAT_QTY_TOL else value
+
     needs_live_rate = any(
-        abs(value) > FLAT_QTY_TOL for value in cost_unrated.values()
+        _snapped_unrated_cost(symbol) != 0.0
+        for symbol in net_qty if symbol not in unsupported_tx_currency
     ) or any(
         quote is not None and quote["currency"] == "USD"
-        for quote in quotes.values()
+        for symbol, quote in quotes.items()
+        if symbol not in unsupported_tx_currency
     )
     live_rate = None
     if needs_live_rate:
@@ -2664,6 +2684,32 @@ def _portfolio_summary_data(portfolio_id, request_id):
     holdings = []
     allocation_excluded = []
     for symbol, held in net_qty.items():
+        if abs(held) <= FLAT_QTY_TOL:
+            # Flat: no quote was fetched and none is needed — the realized
+            # gain is a ledger fact. Unsupported tx currency, or an unrated
+            # cost with no usable live rate, leaves no honest CAD cost.
+            if symbol in unsupported_tx_currency:
+                unpriced.append(symbol)
+                continue
+            unrated = _snapped_unrated_cost(symbol)
+            if unrated != 0.0 and not _usable_fx_rate(live_rate):
+                unpriced.append(symbol)
+                continue
+            cost_basis += (
+                cost_stored.get(symbol, 0.0)
+                + (unrated * live_rate if unrated else 0.0)
+            )
+            continue
+        if symbol in unsupported_tx_currency:
+            # The transaction currency is the root cause whatever the
+            # quote side would have said — name it, consistently.
+            unpriced.append(symbol)
+            if held > FLAT_QTY_TOL:
+                reason = ("unsupported currency: "
+                          f"{unsupported_tx_currency[symbol]}")
+                allocation_excluded.append({"ticker": symbol,
+                                            "reason": reason})
+            continue
         quote = quotes[symbol]
         if quote is None:
             unpriced.append(symbol)
@@ -2715,12 +2761,6 @@ def _portfolio_summary_data(portfolio_id, request_id):
         # below reuses the SAME quote and rate through _cad_long_value, so
         # the two agree for a normal position while the allocation base can
         # still reject a nonpositive/nonfinite CAD value.
-        # Fractional residue is not a holding: 0.1 + 0.2 − 0.3 leaves
-        # 5.55e-17 shares, which must not become a phantom wedge, day
-        # move, or percentage base. Snap only the QUANTITY — the cost
-        # basis below keeps the realized trade.
-        if abs(held) <= FLAT_QTY_TOL:
-            held = 0.0
         # One value per ticker, computed ONCE: the headline total and the
         # donut's wedge must come from the same number, or a wedge could
         # disagree with the total it claims to be a fraction of.
@@ -2868,16 +2908,76 @@ def _now_iso_utc():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _widget_no_store(response):
+    """Mark a widget-route response non-cacheable (tokens/payloads)."""
+    if isinstance(response, tuple):
+        response = app.make_response(response)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _widget_origin_denied():
+    """True when an Origin header names a different origin than this host.
+
+    Same comparison as _read_telemetry_json; a MISSING Origin is fine
+    (the Android widget sends none, and a non-browser client cannot be
+    a confused deputy the way a cross-site browser form can).
+    """
+    origin = request.headers.get("Origin")
+    return origin is not None and origin != request.host_url.rstrip("/")
+
+
+def _touch_widget_token_safely(row):
+    """Record last_used_at at most once an hour, never failing the fetch.
+
+    A naive or malformed stored timestamp counts as stale (touch it);
+    an aware one younger than an hour is left alone — a widget polls
+    often, and a write per poll is wasted disk. A failed touch only
+    logs (token id ONLY — never the credential or the header).
+    """
+    token_id = row["id"]
+    last_used = row.get("last_used_at") if hasattr(row, "get") else None
+    parsed = None
+    if isinstance(last_used, str) and last_used:
+        try:
+            parsed = datetime.fromisoformat(last_used)
+        except ValueError:
+            parsed = None
+    if parsed is not None and parsed.tzinfo is not None:
+        if datetime.now(timezone.utc) - parsed < timedelta(hours=1):
+            return
+    try:
+        db.touch_widget_token(token_id, _now_iso_utc())
+    except Exception:
+        app.logger.warning(
+            "event=widget_token_touch_failed request_id=%s token_id=%s",
+            getattr(g, "request_id", "none"), token_id)
+
+
+def _widget_create_error(exc):
+    """Map db.create_widget_token's cap/replace refusals to HTTP."""
+    if str(exc) == "widget_token_cap":
+        return _widget_no_store((jsonify({
+            "error": "widget token limit reached;"
+                     " revoke a token in Preferences first"}), 409))
+    if str(exc) == "replace_not_owned":
+        return _widget_no_store(
+            (jsonify({"error": "token not found"}), 404))
+    raise exc
+
+
 def _widget_portfolio_id(body):
     """A positive integer portfolio_id from a JSON body, or None.
 
     bool is checked FIRST because `isinstance(True, int)` is True in
     Python — without it, `{"portfolio_id": true}` would be read as id 1.
+    The 2**63-1 bound keeps SQLite's signed-64-bit integer binding safe.
     """
     if not isinstance(body, dict):
         return None
     pid = body.get("portfolio_id")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1 \
+            or pid > 2**63 - 1:
         return None
     return pid
 
@@ -2893,68 +2993,102 @@ def widget_tokens_api():
     the list endpoint never repeats it.
     """
     if request.method == "GET":
-        return jsonify(db.list_widget_tokens(g.user["id"]))
+        return _widget_no_store(jsonify(db.list_widget_tokens(g.user["id"])))
+    if _widget_origin_denied():
+        return _widget_no_store(
+            (jsonify({"error": "forbidden origin"}), 403))
 
     body = request.get_json(silent=True)
+    # Optional replace: the phone reconfiguring a widget replaces its
+    # CURRENT token in the same write, so creation at the cap still fits
+    # and exactly one credential per widget stays live. Absent = create.
+    replace_token_id = None
+    if isinstance(body, dict) and "replace_token_id" in body:
+        raw_replace = body["replace_token_id"]
+        if isinstance(raw_replace, bool) or not isinstance(raw_replace, int) \
+                or raw_replace < 1 or raw_replace > 2**63 - 1:
+            return _widget_no_store((jsonify({
+                "error": "replace_token_id must be a positive integer"}), 400))
+        replace_token_id = raw_replace
+
     scope = body.get("scope") if isinstance(body, dict) else None
     if scope == "watchlist":
         if "portfolio_id" in body:
             # Ambiguous: a watchlist token names no portfolio.
-            return jsonify({"error": "watchlist tokens take no portfolio_id"}), 400
+            return _widget_no_store((jsonify(
+                {"error": "watchlist tokens take no portfolio_id"}), 400))
         token = secrets.token_urlsafe(32)
         created_at = _now_iso_utc()
-        token_id = db.create_widget_token(
-            g.user["id"], None, _hash_widget_token(token), created_at,
-            scope="watchlist")
+        try:
+            token_id = db.create_widget_token(
+                g.user["id"], None, _hash_widget_token(token), created_at,
+                scope="watchlist", replace_token_id=replace_token_id)
+        except ValueError as exc:
+            return _widget_create_error(exc)
         app.logger.info(
             "event=widget_token_created request_id=%s scope=watchlist"
             " token_id=%d", g.request_id, token_id)
-        return jsonify({
+        return _widget_no_store((jsonify({
             "id": token_id,
             "token": token,
             "scope": "watchlist",
             "created_at": created_at,
-        }), 201
+        }), 201))
 
     # An explicit "portfolio" scope is accepted as a synonym for the
     # portfolio_id path below; any other value is an unknown scope.
     if scope is not None and scope != "portfolio":
-        return jsonify({"error": "unknown scope"}), 400
+        return _widget_no_store((jsonify({"error": "unknown scope"}), 400))
 
     portfolio_id = _widget_portfolio_id(body)
     if portfolio_id is None:
-        return jsonify({"error": "portfolio_id must be a positive integer"}), 400
+        return _widget_no_store((jsonify(
+            {"error": "portfolio_id must be a positive integer"}), 400))
     portfolio = db.get_portfolio(portfolio_id, g.user["id"])
     if portfolio is None:
-        return jsonify({"error": "portfolio not found"}), 404
+        return _widget_no_store(
+            (jsonify({"error": "portfolio not found"}), 404))
 
     token = secrets.token_urlsafe(32)
     created_at = _now_iso_utc()
-    token_id = db.create_widget_token(
-        g.user["id"], portfolio["id"], _hash_widget_token(token), created_at)
+    try:
+        token_id = db.create_widget_token(
+            g.user["id"], portfolio["id"], _hash_widget_token(token),
+            created_at, replace_token_id=replace_token_id)
+    except ValueError as exc:
+        return _widget_create_error(exc)
     # Audit without the credential: ids and the portfolio only.
     app.logger.info(
         "event=widget_token_created request_id=%s portfolio_id=%d token_id=%d",
         g.request_id, portfolio["id"], token_id)
-    return jsonify({
+    return _widget_no_store((jsonify({
         "id": token_id,
         "token": token,
         "scope": "portfolio",
         "portfolio_id": portfolio["id"],
         "portfolio_name": portfolio["name"],
         "created_at": created_at,
-    }), 201
+    }), 201))
 
 
 @app.route("/api/widget/tokens/<int:token_id>", methods=["DELETE"])
 def widget_token_api(token_id):
     """Revoke one token. Another user's token reads as a 404, the same
     rule as every other owned row in this file."""
+    if _widget_origin_denied():
+        return _widget_no_store(
+            (jsonify({"error": "forbidden origin"}), 403))
+    if token_id > 2**63 - 1:
+        # Outside SQLite's signed-64-bit range: no such row can exist,
+        # and binding it would raise OverflowError instead of a 404.
+        return _widget_no_store(
+            (jsonify({"error": "token not found"}), 404))
     if not db.delete_widget_token(token_id, g.user["id"]):
-        return jsonify({"error": "token not found"}), 404
+        return _widget_no_store(
+            (jsonify({"error": "token not found"}), 404))
     app.logger.info("event=widget_token_revoked request_id=%s token_id=%d",
                     g.request_id, token_id)
-    return "", 204
+    return _widget_no_store(("", 204))
 
 
 @app.route("/api/widget/summary")
@@ -2978,11 +3112,12 @@ def widget_summary():
             or row["portfolio_name"] is None):
         # Fail closed: a portfolio token whose portfolio row is gone (only
         # reachable by editing the DB by hand) must not serve zeros.
-        return jsonify({"error": "authentication required"}), 401
+        return _widget_no_store(
+            (jsonify({"error": "authentication required"}), 401))
 
-    db.touch_widget_token(row["id"], _now_iso_utc())
+    _touch_widget_token_safely(row)
     data = _portfolio_summary_data(row["portfolio_id"], g.request_id)
-    return jsonify({
+    return _widget_no_store(jsonify({
         "portfolio_name": row["portfolio_name"],
         "currency": data["currency"],
         "total_value": data["total_value"],
@@ -2991,7 +3126,7 @@ def widget_summary():
         "total_gain": data["total_gain"],
         "total_gain_pct": data["total_gain_pct"],
         "unpriced": data["unpriced"],
-    })
+    }))
 
 
 @app.route("/api/widget/watchlist")
@@ -3001,20 +3136,22 @@ def widget_watchlist():
 
     Same exemption and same self-check as widget_summary. Only a
     `scope='watchlist'` token is accepted here; a portfolio token is 401.
-    The reply is the SAME `{symbols, quotes}` shape the session
-    /api/watchlist route serves, through the shared
-    `_watchlist_quotes_payload` helper, so the two can never drift. The
-    token names its owner, so no query can steer it.
+    The reply DELIBERATELY diverges from the session /api/watchlist
+    route: through the shared `_watchlist_quotes_payload` helper with
+    `for_widget=True` it is capped at 200 symbols (`truncated_count`)
+    and quotes carry no company names. The token names its owner, so
+    no query can steer it.
     """
     header = request.headers.get("Authorization", "")
     token = header[len("Bearer "):].strip() if header.startswith("Bearer ") else ""
     row = db.get_widget_token(_hash_widget_token(token)) if token else None
     if row is None or row["scope"] != "watchlist":
-        return jsonify({"error": "authentication required"}), 401
+        return _widget_no_store(
+            (jsonify({"error": "authentication required"}), 401))
 
-    db.touch_widget_token(row["id"], _now_iso_utc())
-    return jsonify(_watchlist_quotes_payload(
-        row["user_id"], g.request_id, "widget_watchlist"))
+    _touch_widget_token_safely(row)
+    return _widget_no_store(jsonify(_watchlist_quotes_payload(
+        row["user_id"], g.request_id, "widget_watchlist", for_widget=True)))
 
 
 # ---------------------------------------------------------------------------
@@ -3043,8 +3180,8 @@ def widget_watchlist():
 # cannot go stale, so the money math never waits on Yahoo and never
 # needs refreshing. (Names are the one courtesy fetch: get_name
 # consults the process-lifetime name cache — one .info per sold ticker
-# after a restart; a ticker Yahoo can't name retries each poll until it
-# can. Only the name can degrade; the money never waits on it.)
+# after a restart; a ticker Yahoo can't name retries after the name
+# failure cache's TTL. Only the name can degrade; the money never waits on it.)
 #
 # SHORTS ARE SYMMETRIC, not special-cased (nothing stops a SELL bigger
 # than the position — the summary's net_qty already goes negative):
@@ -4098,14 +4235,22 @@ def delete_fund_classification(symbol):
 # overview's gap-fill).
 #
 # Shared by the session route below and the widget bearer route
-# (`/api/widget/watchlist`, #59), so the two can never drift. `operation`
-# only labels the degradation log line.
-def _watchlist_quotes_payload(user_id, request_id, operation):
+# (`/api/widget/watchlist`, #59). `operation` only labels the degradation
+# log line. The widget DELIBERATELY diverges: it is capped at the first
+# 200 symbols (with `truncated_count`) and skips company names entirely —
+# a home-screen list needs neither a 201st row nor a second Yahoo call
+# per symbol. The session payload is unchanged (full list, names, no cap).
+def _watchlist_quotes_payload(user_id, request_id, operation, for_widget=False):
     # The DB read is the source of truth for what should be displayed —
     # and of WHOM: every read below belongs to the passed-in user.
-    symbols = db.get_symbols(user_id)
-    if not symbols:
-        return {"symbols": [], "quotes": []}
+    all_symbols = db.get_symbols(user_id)
+    symbols = all_symbols[:200] if for_widget else all_symbols
+    truncated_count = len(all_symbols) - len(symbols)
+    if not all_symbols:
+        payload = {"symbols": [], "quotes": []}
+        if for_widget:
+            payload["truncated_count"] = 0
+        return payload
 
     # Fetch all watchlist symbols in parallel — each needs a quote + name,
     # both independent yfinance calls. Threading cuts wall time from
@@ -4119,6 +4264,11 @@ def _watchlist_quotes_payload(user_id, request_id, operation):
             # Same per-symbol resilience as the market overview: a dead
             # symbol just won't appear in "quotes"; its row gap-fills to "—".
             return symbol, None, type(exc).__name__, None
+
+        if for_widget:
+            # No "name" key at all on the widget payload (deliberate
+            # divergence above): the widget shows bare symbols.
+            return symbol, quote, None, None
 
         name_error = None
         try:
@@ -4164,7 +4314,10 @@ def _watchlist_quotes_payload(user_id, request_id, operation):
 
     # An empty watchlist is a normal state, not an error — the frontend
     # shows a friendly "nothing here yet" message.
-    return {"symbols": symbols, "quotes": quotes}
+    payload = {"symbols": symbols, "quotes": quotes}
+    if for_widget:
+        payload["truncated_count"] = truncated_count
+    return payload
 
 
 @app.route("/api/watchlist")

@@ -410,6 +410,134 @@ def test_get_name_raises_when_no_name_exists(fake_yf):
         market_data.get_name("AAPL")
 
 
+def test_concurrent_get_name_misses_share_one_upstream(monkeypatch):
+    """Five concurrent callers for one uncached symbol pay for ONE
+    Ticker.info fetch; latecomers after completion hit the cache."""
+    calls = []
+    entered = []
+    gate = threading.Event()
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            calls.append(symbol)
+
+        @property
+        def info(self):
+            entered.append(1)
+            if not gate.wait(10):
+                raise RuntimeError("gate never opened")
+            return {"shortName": "Apple Inc"}
+
+    class FakeYf:
+        Ticker = FakeTicker
+
+    monkeypatch.setattr(market_data, "yf", FakeYf)
+    results, errors = [], []
+
+    def fetch():
+        try:
+            results.append(market_data.get_name("AAPL"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=fetch) for _ in range(5)]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + 5
+    while not entered and time.monotonic() < deadline:
+        time.sleep(0.005)
+    time.sleep(0.3)
+    gate.set()
+    for t in threads:
+        t.join(10)
+    assert not any(t.is_alive() for t in threads)
+    assert errors == []
+    assert results == ["Apple Inc"] * 5
+    assert calls == ["AAPL"]
+    assert "AAPL" not in market_data._inflight_names
+    # A later call is a plain cache hit — still no new upstream fetch.
+    assert market_data.get_name("AAPL") == "Apple Inc"
+    assert calls == ["AAPL"]
+
+
+def test_concurrent_get_name_failure_shares_and_caches_negative(monkeypatch):
+    """Concurrent failing misses share one upstream call and one failure;
+    the failure is then negatively cached (no refetch) until its expiry,
+    after which the next call retries upstream."""
+    calls = []
+    gate = threading.Event()
+    state = {"fail": True}
+    errors = []
+    error_lock = threading.Lock()
+    arrivals = 0
+    arrival_lock = threading.Lock()
+    start = threading.Barrier(5, timeout=10)
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            calls.append(symbol)
+
+        @property
+        def info(self):
+            if not gate.wait(10):
+                raise RuntimeError("gate never opened")
+            if state["fail"]:
+                raise RuntimeError("Yahoo is down")
+            return {"shortName": "Recovered Inc"}
+
+    class FakeYf:
+        Ticker = FakeTicker
+
+    monkeypatch.setattr(market_data, "yf", FakeYf)
+
+    def fetch():
+        nonlocal arrivals
+        with arrival_lock:
+            arrivals += 1
+        try:
+            start.wait()
+            market_data.get_name("FAIL")
+        except Exception as exc:  # noqa: BLE001 — every failure collected
+            with error_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=fetch) for _ in range(5)]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + 5
+    while arrivals < 5 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert arrivals == 5
+    deadline = time.monotonic() + 5
+    while market_data._inflight_names.get("FAIL") is None \
+            and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert market_data._inflight_names.get("FAIL") is not None
+    time.sleep(0.3)
+    gate.set()
+    for t in threads:
+        t.join(10)
+    assert not any(t.is_alive() for t in threads)
+    assert calls == ["FAIL"], f"one shared upstream call, got {calls}"
+    assert len(errors) == 5
+    assert all(isinstance(exc, RuntimeError) for exc in errors)
+    assert "FAIL" not in market_data._name_cache
+    assert "FAIL" not in market_data._inflight_names
+    assert "FAIL" in market_data._name_failures
+
+    # Within the negative TTL: ValueError, and NO new upstream call.
+    with pytest.raises(ValueError, match="no name available"):
+        market_data.get_name("FAIL")
+    assert calls == ["FAIL"]
+
+    # Past expiry (backdated): the next call retries upstream and caches.
+    market_data._name_failures["FAIL"] = time.monotonic() - 1
+    state["fail"] = False
+    assert market_data.get_name("FAIL") == "Recovered Inc"
+    assert calls == ["FAIL", "FAIL"]
+    assert "FAIL" not in market_data._name_failures
+
+
 # ── get_history: labels ───────────────────────────────────────────────
 
 def test_history_daily_bars_use_date_labels(fake_yf):

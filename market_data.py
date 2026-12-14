@@ -50,6 +50,13 @@ _inflight_quotes = {}
 # policy: a company's name never changes, so entries stay valid forever —
 # no TTL, no timestamps. One Yahoo call per symbol per process lifetime.
 _name_cache = {}
+# Single-flight + negative cache, mirroring quotes: concurrent misses for
+# one symbol share ONE Ticker.info call via _inflight_names, and a failure
+# (exception or missing name) is remembered until its monotonic expiry in
+# _name_failures so a flaky symbol is not re-fetched on every poll.
+_inflight_names = {}
+_name_failures = {}
+_NAME_FAILURE_TTL_SECONDS = 600
 
 # ── History cache — the chart's answer to "clicking a timeframe re-buys
 #    the same data from Yahoo every time".
@@ -196,6 +203,8 @@ def clear_market_caches():
         # operation is active at fixture time); clearing keeps stale state
         # from leaking across tests if a test left one behind.
         _inflight_quotes.clear()
+        _inflight_names.clear()
+        _name_failures.clear()
         _inflight_profiles.clear()
         _inflight_funds.clear()
 
@@ -415,35 +424,64 @@ def get_name(symbol):
 
     Raises on failure or missing name — same boundary rule as get_quote:
     this layer reports problems, the route layer decides the HTTP response.
+    Concurrent misses share one fetch (single-flight, like get_quote); a
+    failure is negatively cached for _NAME_FAILURE_TTL_SECONDS.
     """
-    # Cache check: after the first success this is a pure dict lookup.
     started = time.perf_counter()
-    if symbol in _name_cache:
-        perf.record("market.get_name",
-                    (time.perf_counter() - started) * 1000, cache="hit")
-        return _name_cache[symbol]
+    with _market_lock:
+        if symbol in _name_cache:
+            perf.record("market.get_name",
+                        (time.perf_counter() - started) * 1000, cache="hit")
+            return _name_cache[symbol]
+        expiry = _name_failures.get(symbol)
+        if expiry is not None:
+            if time.monotonic() < expiry:
+                perf.record("market.get_name",
+                            (time.perf_counter() - started) * 1000,
+                            cache="hit")
+                raise ValueError(f"no name available for {symbol}")
+            del _name_failures[symbol]
+        in_flight = _inflight_names.get(symbol)
+        if in_flight is not None:
+            waiter = in_flight
+        else:
+            waiter = None
+            future = Future()
+            _inflight_names[symbol] = future
 
-    # Cache miss: pay the (slow) network cost once.
+    if waiter is not None:
+        name = waiter.result()
+        perf.record("market.get_name",
+                    (time.perf_counter() - started) * 1000, cache="wait")
+        return name
+
     try:
-        info = yf.Ticker(symbol).info
-    except Exception:
+        try:
+            info = yf.Ticker(symbol).info
+            # shortName is Yahoo's display name; longName is the fuller
+            # legal one. `or` falls back when shortName is missing/empty.
+            name = info.get("shortName") or info.get("longName")
+            if not name:
+                raise ValueError(f"no name available for {symbol}")
+        except Exception as exc:
+            with _market_lock:
+                _name_failures[symbol] = (
+                    time.monotonic() + _NAME_FAILURE_TTL_SECONDS)
+            perf.record("market.get_name",
+                        (time.perf_counter() - started) * 1000, cache="miss")
+            future.set_exception(exc)
+            raise
+        with _market_lock:
+            _name_cache[symbol] = name
+            _name_failures.pop(symbol, None)
+        future.set_result(name)
         perf.record("market.get_name",
                     (time.perf_counter() - started) * 1000, cache="miss")
-        raise
-    # shortName is Yahoo's display name; longName is the fuller legal one.
-    # `or` falls back when shortName is missing or empty — either is fine
-    # to show, so we take whichever exists.
-    name = info.get("shortName") or info.get("longName")
-
-    if not name:
-        perf.record("market.get_name",
-                    (time.perf_counter() - started) * 1000, cache="miss")
-        raise ValueError(f"no name available for {symbol}")
-
-    _name_cache[symbol] = name
-    perf.record("market.get_name",
-                (time.perf_counter() - started) * 1000, cache="miss")
-    return name
+        return name
+    finally:
+        with _market_lock:
+            if _inflight_names.get(symbol) is future:
+                del _inflight_names[symbol]
 
 
 def get_stats(symbol):
