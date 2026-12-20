@@ -2,7 +2,7 @@
 
 These are string checks, not rendering tests — pytest can't run a browser.
 What they lock is the PERIOD WHITELIST that decides when the dashed cost
-line (and the y-axis expansion that keeps it on-screen) is allowed:
+line is allowed:
 
   * `common.js` declares it as `COST_LINE_PERIODS = new Set([...])`;
   * that set must equal `set(PERIOD_MAP) - {"1D", "5D", "1M"}` — the
@@ -13,8 +13,9 @@ silently leave `COST_LINE_PERIODS` stale — a new medium/long period would
 just lose its cost line, with no visible error. The comment in common.js
 points here.
 
-Also locked: BOTH hooks (axis expansion and the drawing) honour the
-whitelist, so the axis and the line can never disagree about a period.
+Also locked: the hover line is gated by the whitelist and does NOT expand
+the Y-axis via `afterDataLimits`, so Value mode always uses the full
+vertical chart space.
 """
 
 import re
@@ -25,7 +26,7 @@ from market_data import PERIOD_MAP
 ROOT = Path(__file__).resolve().parent.parent
 
 # The windows too short for net contributions to sit inside the plotted
-# value range — no line, and no axis expansion, on these.
+# value range — no line on these.
 SHORT_PERIODS = {"1D", "5D", "1M"}
 
 
@@ -51,12 +52,18 @@ def test_cost_line_periods_match_period_map():
     )
 
 
-def test_cost_line_gated_in_both_hooks():
-    """The axis expansion (afterDataLimits) AND the drawing
-    (afterDatasetsDraw) must both check the whitelist — otherwise the axis
-    could resize for a period whose line never draws, or vice versa."""
+def test_cost_line_gated_in_draw_hook_without_expanding_y_axis():
+    """The hover drawing hook (afterDatasetsDraw) must check the whitelist,
+    and costLine must not define afterDataLimits — stretching the Y-axis for
+    an invisible hover line leaves blank vertical space on medium ranges."""
     js = common_js()
-    assert js.count("COST_LINE_PERIODS.has(currentPeriod)") >= 2, (
-        "costLine's afterDataLimits and afterDatasetsDraw must both gate on "
+    start = js.index('id: "costLine"')
+    end = js.index("ctx.restore();", start)
+    plugin_block = js[start:end]
+    assert "COST_LINE_PERIODS.has(currentPeriod)" in plugin_block, (
+        "costLine's afterDatasetsDraw must gate on "
         "COST_LINE_PERIODS.has(currentPeriod)"
+    )
+    assert "afterDataLimits" not in plugin_block, (
+        "costLine must not expand the y-axis via afterDataLimits"
     )
