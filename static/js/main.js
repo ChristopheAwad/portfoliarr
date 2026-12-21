@@ -870,8 +870,15 @@ async function refreshPortfolioSummary() {
                 if (!isStaleFollowup && typeof scheduleSummaryStaleFollowup === "function") {
                     scheduleSummaryStaleFollowup(epoch);
                 }
-            } else if (typeof setSummaryStaleVisual === "function") {
-                setSummaryStaleVisual(false);
+            } else {
+                // Fresh data arrived: disarm any pending stale follow-up so
+                // it cannot fire an extra fetch after the fresh paint.
+                if (typeof cancelSummaryStaleFollowup === "function") {
+                    cancelSummaryStaleFollowup();
+                }
+                if (typeof setSummaryStaleVisual === "function") {
+                    setSummaryStaleVisual(false);
+                }
             }
 
             // If this cycle could not price part of the ledger, the derived

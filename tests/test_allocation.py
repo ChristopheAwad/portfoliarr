@@ -1235,6 +1235,50 @@ def test_unsupported_currency_ticker_never_fetches_profile(
     assert any(e["ticker"] == "EURX" for e in body["excluded"])
 
 
+def test_stored_unsupported_currency_excluded_before_quote_and_profile(
+        client, fake_market, monkeypatch):
+    """A long whose STORED currency is unsupported (EUR) is excluded with
+    the summary's stored-currency reason BEFORE any quote/profile work —
+    even when its live quote would return a supported currency (CAD).
+    It never enters the allocation base/coverage."""
+    seed("EURSTOCK", 10.0, 5, currency="EUR", fx_rate=1.0)
+    seed("RY.TO", 100.0, 10)
+    # Live quote says CAD: without the stored-currency filter this holding
+    # would be priced into the base (the #134 review bug).
+    fake_market.quotes["EURSTOCK"] = make_quote(
+        "EURSTOCK", 10.0, 9.0, currency="CAD")
+    fake_market.quotes["RY.TO"] = make_quote("RY.TO", 100.0, 98.0)
+    fake_market.profiles["RY.TO"] = make_profile(sector="Financials")
+    fake_market.profiles["EURSTOCK"] = make_profile(sector="Technology")
+
+    quote_calls, profile_calls = [], []
+
+    def counting_quote(symbol):
+        quote_calls.append(symbol)
+        return fake_market.quotes[symbol]
+
+    def counting_profile(symbol):
+        profile_calls.append(symbol)
+        return fake_market.profiles[symbol]
+
+    monkeypatch.setattr(app_module, "get_quote", counting_quote)
+    monkeypatch.setattr(app_module, "get_profile", counting_profile)
+
+    body = client.get("/api/portfolio/allocation?by=sector").get_json()
+    assert "EURSTOCK" not in quote_calls, "stored-EUR row must not be quoted"
+    assert "EURSTOCK" not in profile_calls, "stored-EUR row must not be profiled"
+    assert body["excluded"] == [
+        {"ticker": "EURSTOCK", "reason": "unsupported currency: EUR"}]
+    assert [s["key"] for s in body["slices"]] == ["Financials"]
+    assert_coverage(body["coverage"], 1000.0, classified=1000.0)
+
+    # Summary agrees on the exclusion (same ticker, same stored reason).
+    summary = client.get("/api/portfolio/summary").get_json()
+    assert {"ticker": "EURSTOCK",
+            "reason": "unsupported currency: EUR"} in (
+                summary["allocation_excluded"])
+
+
 def test_usd_without_live_rate_never_fetches_profile(
         client, fake_market, monkeypatch):
     """A USD holding with no live USDCAD rate is excluded. Profiles are

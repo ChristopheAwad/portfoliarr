@@ -489,7 +489,8 @@ def to_markdown(report):
             if outcome == "miss":
                 miss_p95 = row["p95_ms"]
         calls = sum(counts.values())
-        rate = f"{counts['hit'] / calls * 100:.0f}%" if calls else "-"
+        # Stale serves are cached serves (matches app.py/preferences.js).
+        rate = f"{(counts['hit'] + counts['stale']) / calls * 100:.0f}%" if calls else "-"
         lines.append(
             f"| {name} | {counts['hit']} | {counts['miss']} | "
             f"{counts['wait']} | {counts['stale']} | {rate} | {miss_p95} |")

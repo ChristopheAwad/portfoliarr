@@ -339,8 +339,9 @@ def _apply_gzip(response):
         return response
     if response.headers.get("Content-Encoding"):
         return response
-    if getattr(response, "direct_passthrough", False):
-        response.direct_passthrough = False
+    # Passthrough is only disabled AFTER the compressible-type and
+    # Accept-Encoding checks below (just before get_data), so fonts,
+    # images and non-gzip clients keep sendfile passthrough.
     if getattr(response, "is_streamed", False):
         # Flask static files are a file wrapper, not a generator stream:
         # reading them is safe once passthrough is off. Detect that case
@@ -363,6 +364,8 @@ def _apply_gzip(response):
         return response
     if not _accepts_gzip():
         return response
+    if getattr(response, "direct_passthrough", False):
+        response.direct_passthrough = False
     try:
         data = response.get_data()
     except Exception:  # noqa: BLE001
@@ -1781,7 +1784,10 @@ def index_quotes():
     quotes_map = {}
     failures = []
     with ThreadPoolExecutor(max_workers=min(len(symbols), 8)) as pool:
-        for symbol, quote, error_type in pool.map(fetch_index_quote, symbols):
+        # _submit futures (not pool.map) so contextvars — the stale scope —
+        # propagates into workers and SWR stale serves set the header.
+        _index_futs = [_submit(pool, fetch_index_quote, s) for s in symbols]
+        for symbol, quote, error_type in [f.result() for f in _index_futs]:
             if quote is not None:
                 quotes_map[symbol] = quote
             else:
@@ -4099,11 +4105,13 @@ def portfolio_allocation():
     # ── PASS 1: fold transactions into per-ticker net quantities ─────────
     transactions = db.get_transactions(g.portfolio_id)
     net_qty = {}
-    _unsupported_stored_alloc = set()
+    # symbol -> first unsupported STORED currency (mirrors the summary's
+    # unsupported_tx_currency dict, incl. its reason wording below).
+    _unsupported_stored_alloc = {}
     for tx in transactions:
         symbol = tx["ticker"]
         if tx.get("currency") not in ("USD", "CAD"):
-            _unsupported_stored_alloc.add(symbol)
+            _unsupported_stored_alloc.setdefault(symbol, tx.get("currency"))
         sign = 1 if tx["transaction_type"] == "BUY" else -1
         net_qty[symbol] = net_qty.get(symbol, 0) + sign * tx["qty"]
 
@@ -4133,7 +4141,18 @@ def portfolio_allocation():
     quote_failures = []
     profiles = {}
     profile_failures_all = []
-    ordered_longs = sorted(longs)
+    # Stored unsupported-currency longs are excluded BEFORE any quote/
+    # profile/FX task: the summary excludes them on the stored currency
+    # alone whatever a live quote would say, so allocation must never
+    # quote/profile them, count them in the base/coverage, or miscount
+    # them in profile degradation logging. Reason matches summary.
+    _pre_excluded_alloc = [
+        {"ticker": s,
+         "reason": f"unsupported currency: {_unsupported_stored_alloc[s]}"}
+        for s in sorted(longs) if s in _unsupported_stored_alloc
+    ]
+    ordered_longs = [s for s in sorted(longs)
+                     if s not in _unsupported_stored_alloc]
     _profile_candidates_alloc = (
         [s for s in ordered_longs
          if profile_field is not None and s not in _unsupported_stored_alloc]
@@ -4194,7 +4213,7 @@ def portfolio_allocation():
         _log_fx_degraded("allocation", g.request_id, _fx_err_alloc)
 
     base = []
-    excluded = []
+    excluded = list(_pre_excluded_alloc)
     for symbol in ordered_longs:
         value, reason = _cad_long_value(
             longs[symbol], quotes.get(symbol), live_rate)
@@ -6266,18 +6285,24 @@ def stock_quote(symbol):
         except Exception as exc:
             return None, type(exc).__name__
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        _quote_fut = _submit(pool, _sq_quote)
-        _name_fut = _submit(pool, _sq_name)
-        quote, _quote_err = _quote_fut.result()
-        if quote is None:
-            app.logger.info(
-                "event=quote_unavailable request_id=%s operation=stock_quote "
-                "symbol=%r",
-                g.request_id, symbol,
-            )
-            return jsonify({"error": f"unknown or unquotable symbol: {symbol}"}), 404
+    # Explicit pool (not `with`): on the 404 path the name fetch is useless
+    # and must not block the reply — shutdown(wait=False, cancel_futures=True).
+    pool = ThreadPoolExecutor(max_workers=2)
+    _quote_fut = _submit(pool, _sq_quote)
+    _name_fut = _submit(pool, _sq_name)
+    quote, _quote_err = _quote_fut.result()
+    if quote is None:
+        app.logger.info(
+            "event=quote_unavailable request_id=%s operation=stock_quote "
+            "symbol=%r",
+            g.request_id, symbol,
+        )
+        pool.shutdown(wait=False, cancel_futures=True)
+        return jsonify({"error": f"unknown or unquotable symbol: {symbol}"}), 404
+    try:
         name_value, name_error = _name_fut.result()
+    finally:
+        pool.shutdown(wait=True)
     if name_error is not None:
         app.logger.debug(
             "event=market_name_unavailable request_id=%s operation=stock_quote "
@@ -6510,7 +6535,9 @@ def stock_history(symbol):
 
     failures = []
     with ThreadPoolExecutor(max_workers=min(len(symbols), 8)) as pool:
-        for history_symbol, history, error_type in pool.map(fetch_one, symbols):
+        # _submit futures (not pool.map) so the stale scope propagates.
+        _hist_futs = [_submit(pool, fetch_one, s) for s in symbols]
+        for history_symbol, history, error_type in [f.result() for f in _hist_futs]:
             if history is None or (history_symbol != symbol and not history):
                 errors[history_symbol] = (
                     f"no history available for {history_symbol}"

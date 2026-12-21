@@ -2805,7 +2805,7 @@ function setupTimeframeChart(
     // redraw. The presentational config was set once at creation and is
     // untouched — except the direction color, which is DATA-derived and
     // therefore refreshed WITH the data.
-    async function refresh(period = defaultPeriod, { silent = false, isStaleFollowup = false } = {}) {
+    async function refresh(period = defaultPeriod, { silent = false, isStaleFollowup = false, force = false } = {}) {
         const scope = getScope();
         // A portfolio may have disappeared while this page stayed open.
         // Stock charts use their default "global" scope and remain available.
@@ -2843,14 +2843,19 @@ function setupTimeframeChart(
             let data;
             let degraded = false;
             let fetchedFresh = false;
-            if (cached && (Date.now() - cached.fetchedAt) < ttl) {
+            // A stale follow-up (or explicit force) must ALWAYS hit the
+            // network — never replay a cache entry, fresh or stale.
+            const bypassCache = isStaleFollowup || force;
+            if (cached && !bypassCache && (Date.now() - cached.fetchedAt) < ttl) {
                 data = cached.data;
             } else {
                 // Scope generation is part of the flight key: returning to
                 // the same portfolio after invalidation must not join a read
                 // that started before the change.
                 const flightKey = JSON.stringify([scopeAtStart, cacheKey]);
-                let flight = chartPending.get(flightKey);
+                // A follow-up/forced refresh must not join a pending flight
+                // that may itself resolve as a stale serve.
+                let flight = bypassCache ? null : chartPending.get(flightKey);
                 if (!flight) {
                     flight = (async () => {
                         const endpointUrl = typeof endpoint === "function"
@@ -2883,7 +2888,12 @@ function setupTimeframeChart(
                 // poison the cache: retry and later switches must fetch a
                 // real reply. An older same-period response must not replace
                 // fresher data either.
-                if (!degraded && scopeAtStart === scopeGeneration &&
+                // A stale serve is painted with its indicator but NEVER
+                // cached — including silent preloads — so switching to a
+                // preloaded period cannot replay un-indicated stale data,
+                // and the follow-up refresh always refetches.
+                const servedStale = Boolean(data && data.__portfoliarrStale === true);
+                if (!degraded && !servedStale && scopeAtStart === scopeGeneration &&
                     scope === getScope() &&
                     isLatestChartRequest(period, requestGeneration)) {
                     chartCache[cacheKey] = { data, fetchedAt: Date.now() };

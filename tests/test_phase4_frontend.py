@@ -693,12 +693,246 @@ def test_measure_perf_counts_stale():
             capture_output=True, text=True, timeout=30,
         )
         if result.returncode == 0:
-            assert "| market.get_quote | 2 | 1 | 1 | 3 |" in result.stdout
+            # hit=2 + stale=3 of 7 calls = 71% (stale counts as cached).
+            assert "| market.get_quote | 2 | 1 | 1 | 3 | 71% |" in result.stdout
             return
     pytest.skip("playwright unavailable in both interpreters")
 
 
+# ---------------------------------------------------------------------------
+# common.js: setupTimeframeChart stale follow-up (real factory, not a stub)
+# ---------------------------------------------------------------------------
+
+CHART_STALE_INTEGRATION_HARNESS = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(process.argv[1] + '/static/js/common.js', 'utf8');
+const start = source.indexOf('function historyRequestUrl(');
+const end = source.indexOf('// PROFILE DROPDOWN', start);
+assert(start >= 0 && end > start);
+const frames = [], requests = [], staleCalls = [];
+let scope = 1, now = 0;
+Date.now = () => now;
+globalThis.perfMark = () => {};
+globalThis.requestAnimationFrame = callback => frames.push(callback);
+globalThis.fetch = url => new Promise((resolve, reject) => requests.push({url, resolve, reject}));
+globalThis.window = {handlers:{}, addEventListener(name, fn) {
+    (this.handlers[name] ||= []).push(fn);
+}, dispatch(name) {for (const fn of this.handlers[name] || []) fn();}};
+globalThis.document = {documentElement: {}, hidden: false, addEventListener() {},
+    createElement() { return element(); },
+    createTextNode(value) { return {nodeValue: value, textContent: value}; }};
+globalThis.localStorage = {getItem() {return null;}, setItem() {}};
+globalThis.getComputedStyle = () => ({getPropertyValue: () => '#123456'});
+globalThis.hexToRgba = () => 'rgba(1,2,3,.75)';
+globalThis.tickTargetForWidth = () => 6;
+globalThis.buildXTickLabels = labels => labels;
+globalThis.crosshairPlugin = {};
+globalThis.oppositePositioner = () => ({});
+globalThis.CHART_COLORS = {up: {line: 'green'}, down: {line: 'red'}};
+globalThis.getCompareColors = () => ['blue', 'purple', 'orange'];
+globalThis.GHOST_EVENT_WINDOW_MS = 500;
+// Captured timers for the 1500 ms stale follow-up.
+const timers = [];
+globalThis.setTimeout = (fn, delay) => { const t = {fn, delay}; timers.push(t); return t; };
+globalThis.clearTimeout = t => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); };
+function fireTimers() { timers.splice(0).forEach(t => t.fn()); }
+function classes() {
+    const set = new Set();
+    return {toggle(name, on) { on ? set.add(name) : set.delete(name); },
+            add(name) {set.add(name);}, remove(name) {set.delete(name);},
+            contains(name) {return set.has(name);}};
+}
+function element() {
+    let text = '';
+    return {children: [], hidden: false, style: {}, classList: classes(),
+        handlers: {},
+        get textContent() {
+            if (this.children.length) {
+                return this.children.map(node =>
+                    node.nodeValue ?? node.textContent ?? '').join('');
+            }
+            return text;
+        },
+        set textContent(value) {text = value; this.children = [];},
+        addEventListener(name, fn) {this.handlers[name] = fn;},
+        click() {this.handlers.click?.({target: this});},
+        append(...nodes) {this.children.push(...nodes);},
+        replaceChildren(...nodes) {this.children = nodes; text = '';}};
+}
+function button(text, mode) {
+    return {textContent: text, dataset: mode ? {chartMode: mode} : {},
+            classList: classes(), closest() {return this;}};
+}
+const buttons = ['1D', '5D', '1M', '3M', '6M', 'YTD', '1Y', '5Y', 'MAX'].map(x => button(x));
+buttons[1].classList.add('active');
+const buttonBar = {handlers: {}, querySelectorAll() {return buttons;},
+    addEventListener(name, fn) {this.handlers[name] = fn;}};
+const canvas = {parentElement: {clientWidth: 600}, getContext() {return {};},
+    addEventListener() {}, getBoundingClientRect() {return {left: 0, top: 0};}};
+const comparisonReadout = element();
+const cardClasses = new Set();
+let chartStaleTimer = null;
+function cancelFollowup() {
+    if (chartStaleTimer !== null) clearTimeout(chartStaleTimer);
+    chartStaleTimer = null;
+}
+// Mirrors main.js handleChartStaleResponse, but drives the REAL factory
+// handle (not a stubbed refreshPortfolioChart).
+function onStaleResponse({stale, period, isStaleFollowup = false}) {
+    staleCalls.push({stale, period, isStaleFollowup});
+    if (!stale) { cardClasses.delete('portfolio-stale'); cancelFollowup(); return; }
+    cardClasses.add('portfolio-stale');
+    if (isStaleFollowup) return;
+    cancelFollowup();
+    chartStaleTimer = setTimeout(() => {
+        chartStaleTimer = null;
+        handle.refresh(period, {isStaleFollowup: true});
+    }, 1500);
+}
+class FakeChart {
+    static Tooltip = {positioners: {}};
+    constructor(ctx, config) {
+        this.data = config.data; this.options = config.options; this.plugins = config.plugins;
+        this.updates = []; this.resizes = 0; this.tooltip = {setActiveElements() {}};
+        this.scales = {x: {}, y: {}};
+        this.width = 600; this.height = 300;
+        this.chartArea = {left:0, right:600, top:0, bottom:300};
+    }
+    resize() { this.resizes++; this.width = canvas.parentElement.clientWidth; this.chartArea.right = this.width; }
+    update(mode) {
+        const scale = {id: 'y', min: 100, max: 200};
+        const p = this.plugins.find(p => p.id === 'prevCloseLine');
+        if (p) p.afterDataLimits(this, {scale});
+        this.updates.push({mode: mode ?? 'default', min: scale.min, values: [...this.data.datasets[0].data]});
+    }
+    draw() {}
+    setActiveElements() {}
+}
+globalThis.Chart = FakeChart;
+vm.runInThisContext(source.slice(start, end));
+const handle = setupTimeframeChart({canvas, buttonBar, datasetLabel: 'Value',
+    endpoint: () => '/history', defaultPeriod: '5D',
+    getScope: () => scope, getBenchmarks: () => [], comparisonReadout,
+    onStaleResponse});
+const data = (a, b) => ({labels: ['2026-01-01', '2026-01-02'], values: [a, b],
+    index_values: [100, 105], costs: [a, a], twrr_pct: 5});
+async function flush() {for (let i = 0; i < 15; i++) await Promise.resolve();}
+async function frame() {const pending = frames.splice(0); pending.forEach(fn => fn()); await flush();}
+async function succeed(index, value, stale = false) {
+    requests[index].resolve({ok: true, headers: {get: n => (n === 'X-Portfoliarr-Stale' && stale ? '1' : null)}, json: async () => value});
+    await flush();
+}
+"""
+
+
+def test_chart_stale_reply_not_cached_and_followup_refetches():
+    run_node(CHART_STALE_INTEGRATION_HARNESS, wrap(r"""
+        // First reply is a SWR stale serve.
+        handle.refresh('5D');
+        assert.equal(requests.length, 1);
+        await succeed(0, data(100, 110), true);
+        await flush(); await frame(); await frame();
+        assert.deepEqual(staleCalls, [{stale: true, period: '5D', isStaleFollowup: false}]);
+        assert.equal(cardClasses.has('portfolio-stale'), true);
+        assert.equal(timers.length, 1, 'one follow-up armed');
+        assert.equal(timers[0].delay, 1500);
+        // The follow-up must make a SECOND network request: the stale reply
+        // was not cached in chartCache and follow-ups bypass the cache.
+        fireTimers();
+        await flush();
+        assert.equal(requests.length, 2, 'follow-up refetches (stale not cached)');
+        // Fresh reply clears the stale state.
+        await succeed(1, data(100, 120), false);
+        await flush(); await frame(); await frame();
+        assert.deepEqual(staleCalls.at(-1), {stale: false, period: '5D', isStaleFollowup: true});
+        assert.equal(cardClasses.has('portfolio-stale'), false, 'fresh clears stale');
+        assert.equal(timers.length, 0, 'fresh does not re-arm');
+        // The fresh reply IS cached: a same-period refresh within TTL
+        // makes no network request.
+        handle.refresh('5D');
+        await flush(); await frame(); await frame();
+        assert.equal(requests.length, 2, 'fresh reply is cached');
+    """))
+
+
+# ---------------------------------------------------------------------------
+# stock.js: chart stale handler
+# ---------------------------------------------------------------------------
+
+STOCK_STALE_HARNESS = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(process.argv[1] + '/static/js/stock.js', 'utf8');
+const start = source.indexOf('// Honest stale-serve follow-up for the stock chart');
+const end = source.indexOf('const stockChartHandle = setupTimeframeChart({', start);
+assert(start >= 0 && end > start);
+const timers = [];
+globalThis.setTimeout = (fn, delay) => { const t = {fn, delay}; timers.push(t); return t; };
+globalThis.clearTimeout = t => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); };
+function fireTimers() { timers.splice(0).forEach(t => t.fn()); }
+const cardClasses = new Set();
+const card = {classList: {add: c => cardClasses.add(c), remove: c => cardClasses.delete(c),
+    toggle: (c, on) => { on ? cardClasses.add(c) : cardClasses.delete(c); }}};
+const canvasEl = {closest: () => card, parentElement: card};
+const buttonHandlers = {};
+const buttonsEl = {addEventListener(name, fn) { buttonHandlers[name] = fn; }};
+const docHandlers = {};
+globalThis.document = {hidden: false,
+    getElementById: () => canvasEl,
+    querySelector: () => buttonsEl,
+    addEventListener(name, fn) { docHandlers[name] = fn; }};
+globalThis.symbol = 'AAPL';
+globalThis.activePeriod = '5D';
+const chartCalls = [];
+let stockChartHandle = {refresh: (period, opts) => chartCalls.push({period, opts})};
+vm.runInThisContext(source.slice(start, end));
+async function flush() { for (let i = 0; i < 10; i++) await Promise.resolve(); }
+"""
+
+
+def test_stock_chart_stale_handler_marks_and_follows_up_once():
+    run_node(STOCK_STALE_HARNESS, wrap(r"""
+        handleStockChartStaleResponse({stale: true, period: '5D'});
+        assert.equal(cardClasses.has('portfolio-stale'), true, 'stale marked on chart container');
+        assert.equal(timers.length, 1, 'exactly one follow-up armed');
+        assert.equal(timers[0].delay, 1500);
+        fireTimers();
+        assert.deepEqual(chartCalls, [{period: '5D', opts: {isStaleFollowup: true}}],
+            'one guarded follow-up network refresh');
+        // A stale follow-up reply must not loop.
+        handleStockChartStaleResponse({stale: true, period: '5D', isStaleFollowup: true});
+        assert.equal(timers.length, 0, 'follow-up stale reply does not re-arm');
+        // Fresh response clears stale state and disarms.
+        handleStockChartStaleResponse({stale: true, period: '5D'});
+        assert.equal(timers.length, 1);
+        handleStockChartStaleResponse({stale: false, period: '5D'});
+        assert.equal(cardClasses.has('portfolio-stale'), false, 'fresh clears stale');
+        assert.equal(timers.length, 0);
+        // Timeframe switch cancels the pending follow-up.
+        handleStockChartStaleResponse({stale: true, period: '5D'});
+        buttonHandlers.click({target: {closest: () => ({textContent: ' 1M '})}});
+        fireTimers();
+        assert.equal(chartCalls.length, 1, 'switch cancels follow-up');
+        assert.equal(cardClasses.has('portfolio-stale'), false);
+        // Period guard: a follow-up armed for 5D does not fire for 1M.
+        handleStockChartStaleResponse({stale: true, period: '5D'});
+        stockVisiblePeriod = '1M';
+        fireTimers();
+        assert.equal(chartCalls.length, 1, 'period guard blocks stale-period follow-up');
+        // Hidden tab cancels pending timers.
+        stockVisiblePeriod = '5D';
+        handleStockChartStaleResponse({stale: true, period: '5D'});
+        document.hidden = true;
+        docHandlers.visibilitychange();
+        assert.equal(timers.length, 0, 'hidden tab cancels follow-up');
+    """))
+
+
 def test_stale_css_and_no_duplicate_snapshot_prefix():
+
     css = (ROOT / "static/style.css").read_text()
     assert ".portfolio-stale" in css
     assert "--text-secondary" in css
