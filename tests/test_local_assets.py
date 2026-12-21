@@ -70,12 +70,13 @@ def test_authenticated_pages_use_ordered_local_deferred_scripts(
             "/static/vendor/chart.umd.4.6.1.js",
             "/static/vendor/chartjs-plugin-annotation.3.1.0.min.js",
         ] + expected
-    assert [script["src"] for script in scripts] == expected
+    assert [script["src"].split("?v=")[0] for script in scripts] == expected
+    assert all("?v=" in script["src"] for script in scripts)
     assert all("defer" in script and "async" not in script for script in scripts)
     assert "fonts.googleapis.com" not in html
     assert "fonts.gstatic.com" not in html
     assert "cdn.jsdelivr.net" not in html
-    assert html.index("localStorage.getItem('theme')") < html.index('href="/static/style.css"')
+    assert html.index("localStorage.getItem('theme')") < html.index('href="/static/style.css?v=')
 
 
 @pytest.mark.parametrize("path", ["/", "/stock/AAPL", "/ledger", "/preferences"])
@@ -112,7 +113,7 @@ def test_signed_out_auth_pages_use_local_fonts_and_keep_forms(fresh_db):
         assert not any(tag == "script" and "src" in attrs for tag, attrs in tags)
         assert "fonts.googleapis.com" not in html
         assert "fonts.gstatic.com" not in html
-        assert html.index("localStorage.getItem('theme')") < html.index('href="/static/style.css"')
+        assert html.index("localStorage.getItem('theme')") < html.index('href="/static/style.css?v=')
 
 
 def test_chart_assets_are_real_pinned_fixtures_served_without_login(fresh_db):

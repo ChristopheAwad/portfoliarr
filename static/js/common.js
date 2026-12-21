@@ -39,6 +39,8 @@ const REFRESH_MS = 60000;
 // call perfMark() unconditionally.
 window.perfMark = window.perfMark || function () {};
 
+// Summary snapshots (main.js paints header totals from these before the
+// live summary lands). Keys are `portfoliarr_summary_v1:<userId>:<pid>`.
 const nativeFetch = window.fetch.bind(window);
 window.fetch = async (...args) => {
     // perf.js (loaded before this file) times every request here; the
@@ -52,6 +54,7 @@ window.fetch = async (...args) => {
     } catch { /* measurement is best-effort */ }
     if (response.status === 401
         && !window.location.pathname.startsWith("/auth/")) {
+        try { clearPortfolioSummarySnapshots(); } catch { /* best-effort */ }
         window.location.assign("/auth/login");
     }
     return response;
@@ -68,6 +71,63 @@ let portfolioStartupFailed = false;
 let portfolioRecoveryPending = null;
 let latestPortfolioListPromise = null;
 let finishPortfolioStartup = null;
+
+// Summary snapshots (main.js paints header totals from these before the
+// live summary lands). Keys are `portfoliarr_summary_v1:<userId>:<pid>`.
+// Function declarations hoist, so the 401 fetch hook above can call
+// clearPortfolioSummarySnapshots() at runtime.
+const SUMMARY_SNAPSHOT_PREFIX = "portfoliarr_summary_v1:";
+function getCurrentUserId() {
+    try {
+        const value = document.body?.dataset?.userId;
+        return value ? String(value) : null;
+    } catch { return null; }
+}
+function summarySnapshotKeys() {
+    const keys = [];
+    try {
+        const storage = localStorage;
+        if (!storage) return keys;
+        if (typeof storage.key === "function" && typeof storage.length === "number") {
+            for (let i = 0; i < storage.length; i++) {
+                const key = storage.key(i);
+                if (key && key.startsWith(SUMMARY_SNAPSHOT_PREFIX)) keys.push(key);
+            }
+        } else {
+            for (const key of Object.keys(storage)) {
+                if (key.startsWith(SUMMARY_SNAPSHOT_PREFIX)) keys.push(key);
+            }
+        }
+    } catch { /* storage unavailable — no snapshots to manage */ }
+    return keys;
+}
+function removeSummarySnapshotKey(key) {
+    try {
+        if (typeof localStorage?.removeItem === "function") localStorage.removeItem(key);
+    } catch { /* best-effort cleanup */ }
+}
+function clearPortfolioSummarySnapshots() {
+    for (const key of summarySnapshotKeys()) removeSummarySnapshotKey(key);
+}
+function removePortfolioSummarySnapshot(userId, portfolioId) {
+    if (!userId || !portfolioId) return;
+    removeSummarySnapshotKey(`${SUMMARY_SNAPSHOT_PREFIX}${userId}:${portfolioId}`);
+}
+function prunePortfolioSummarySnapshots(userId, validPortfolioIds) {
+    if (!userId || !Array.isArray(validPortfolioIds)) return;
+    const valid = new Set(validPortfolioIds.map((id) => String(id)));
+    const prefix = `${SUMMARY_SNAPSHOT_PREFIX}${userId}:`;
+    for (const key of summarySnapshotKeys()) {
+        if (!key.startsWith(prefix)) continue;
+        if (!valid.has(key.slice(prefix.length))) removeSummarySnapshotKey(key);
+    }
+}
+if (typeof window !== "undefined") {
+    window.getCurrentUserId = getCurrentUserId;
+    window.clearPortfolioSummarySnapshots = clearPortfolioSummarySnapshots;
+    window.removePortfolioSummarySnapshot = removePortfolioSummarySnapshot;
+    window.prunePortfolioSummarySnapshots = prunePortfolioSummarySnapshots;
+}
 
 function currentPortfolioId() { return activePortfolioId; }
 function portfolioEpoch() { return portfolioGeneration; }
@@ -110,6 +170,29 @@ function setPortfolioLoadStatus(message) {
     const text = document.getElementById("portfolio-load-message");
     if (text) text.textContent = message;
     if (status) status.hidden = !message;
+}
+
+// Publish a validated portfolio list (from the network or the embedded
+// boot script) into shared state and prune summary snapshots for portfolios
+// that no longer exist. Returns the selected portfolio id.
+function publishPortfolioList(list) {
+    const recovering = portfolioStartupFailed && activePortfolioId === null;
+    knownPortfolios = list;
+    let saved = NaN;
+    try { saved = Number(localStorage.getItem("activePortfolioId")); } catch { /* ignore */ }
+    const wanted = list.some((item) => item.id === saved) ? saved : list[0].id;
+    setActivePortfolio(wanted);
+    portfoliosLoaded = true;
+    portfolioStartupFailed = false;
+    setPortfolioLoadStatus("");
+    prunePortfolioSummarySnapshots(getCurrentUserId(),
+        list.map((item) => item.id));
+    document.dispatchEvent(new CustomEvent("portfoliolistchange"));
+    if (recovering) {
+        document.dispatchEvent(new CustomEvent("portfoliochange",
+            { detail: { id: wanted, previous: null } }));
+    }
+    return wanted;
 }
 
 // This public read is always fresh: Preferences calls it after a write, so
@@ -180,6 +263,7 @@ async function loadPortfolioList(generation) {
             portfoliosLoaded = false;
             portfolioStartupFailed = true;
             paintPortfolioSelect();
+            prunePortfolioSummarySnapshots(getCurrentUserId(), []);
             setPortfolioLoadStatus("No portfolios available.");
             document.dispatchEvent(new CustomEvent("portfoliolistchange"));
             if (previous !== null) {
@@ -188,20 +272,7 @@ async function loadPortfolioList(generation) {
             }
             return null;
         }
-        const recovering = portfolioStartupFailed && activePortfolioId === null;
-        knownPortfolios = list;
-        const saved = Number(localStorage.getItem("activePortfolioId"));
-        const wanted = list.some((item) => item.id === saved) ? saved : list[0].id;
-        setActivePortfolio(wanted);
-        portfoliosLoaded = true;
-        portfolioStartupFailed = false;
-        setPortfolioLoadStatus("");
-        document.dispatchEvent(new CustomEvent("portfoliolistchange"));
-        if (recovering) {
-            document.dispatchEvent(new CustomEvent("portfoliochange",
-                { detail: { id: wanted, previous: null } }));
-        }
-        return wanted;
+        return publishPortfolioList(list);
     } catch (error) {
         if (generation !== portfolioListGeneration) return latestPortfolioListPromise;
         if (!activePortfolioId) {
@@ -260,9 +331,35 @@ window.addEventListener("storage", (event) => {
     }
 });
 const portfolioReady = new Promise((resolve) => { finishPortfolioStartup = resolve; });
-refreshPortfolioList().catch((error) => {
-    console.error("portfolio list failed", error);
-});
+
+// Synchronous embedded boot: base.html stamps the signed-in user's
+// portfolios into #initial-portfolios so normal navigation skips the
+// /api/portfolios round-trip entirely. Any doubt (absent element, empty
+// text, invalid JSON, invalid shape) falls back to the network read.
+function tryBootEmbeddedPortfolios() {
+    let element = null;
+    try { element = document.getElementById("initial-portfolios"); } catch { return false; }
+    if (!element) return false;
+    let parsed;
+    try { parsed = JSON.parse(element.textContent || ""); } catch { return false; }
+    if (!Array.isArray(parsed) || parsed.length === 0) return false;
+    const valid = parsed.every((item) => item &&
+        Number.isSafeInteger(item.id) && item.id > 0 &&
+        typeof item.name === "string" && item.name.length > 0);
+    if (!valid) return false;
+    const wanted = publishPortfolioList(parsed);
+    if (finishPortfolioStartup) {
+        const resolve = finishPortfolioStartup;
+        finishPortfolioStartup = null;
+        resolve(wanted);
+    }
+    return true;
+}
+if (!tryBootEmbeddedPortfolios()) {
+    refreshPortfolioList().catch((error) => {
+        console.error("portfolio list failed", error);
+    });
+}
 
 // How long after a finger LIFTS from the chart to keep treating mouse
 // events as "ghosts" to swallow. The browser fires synthetic mouse events
@@ -1646,7 +1743,7 @@ function setupTimeframeChart(
     { canvas, buttonBar, datasetLabel, endpoint, defaultPeriod, onPeriodData,
       onPeriodSummary, onPaintComplete, onVisibleFailure, modeBar, getBenchmarks, comparisonReadout,
       comparisonPrimaryLabel = datasetLabel, getScope = () => "global",
-      chartStatus = null, chartRetry = null }
+      chartStatus = null, chartRetry = null, onStaleResponse = null }
 ) {
     // Guard: the CDN could be unreachable (offline, blocked, down).
     // Without this, "new Chart(...)" would throw and kill EVERYTHING in
@@ -2708,7 +2805,7 @@ function setupTimeframeChart(
     // redraw. The presentational config was set once at creation and is
     // untouched — except the direction color, which is DATA-derived and
     // therefore refreshed WITH the data.
-    async function refresh(period = defaultPeriod, { silent = false } = {}) {
+    async function refresh(period = defaultPeriod, { silent = false, isStaleFollowup = false } = {}) {
         const scope = getScope();
         // A portfolio may have disappeared while this page stayed open.
         // Stock charts use their default "global" scope and remain available.
@@ -2745,6 +2842,7 @@ function setupTimeframeChart(
             const cached = chartCache[cacheKey];
             let data;
             let degraded = false;
+            let fetchedFresh = false;
             if (cached && (Date.now() - cached.fetchedAt) < ttl) {
                 data = cached.data;
             } else {
@@ -2761,7 +2859,16 @@ function setupTimeframeChart(
                             historyRequestUrl(endpointUrl, period, benchmarkParam)
                         );
                         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                        return response.json();
+                        const payload = await response.json();
+                        // Stale-while-revalidate marker: non-enumerable so
+                        // the reply object still serializes/compares as-is.
+                        try {
+                            const stale = typeof response.headers?.get === "function"
+                                && response.headers.get("X-Portfoliarr-Stale") === "1";
+                            Object.defineProperty(payload, "__portfoliarrStale",
+                                { value: stale, enumerable: false });
+                        } catch { /* marker is best-effort */ }
+                        return payload;
                     })();
                     chartPending.set(flightKey, flight);
                     const cleanup = () => {
@@ -2770,6 +2877,7 @@ function setupTimeframeChart(
                     flight.then(cleanup, cleanup);
                 }
                 data = await flight;
+                fetchedFresh = true;
                 degraded = isDegradedReply(data);
                 // A degraded 200 is not a complete chart. Never let it
                 // poison the cache: retry and later switches must fetch a
@@ -2783,6 +2891,19 @@ function setupTimeframeChart(
             }
 
             if (scopeAtStart !== scopeGeneration || scope !== getScope()) return;
+
+            // Honest stale-serve notification (dashboard only passes the
+            // callback): a fresh network reply says whether its data was
+            // soft-expired. Cached replays and silent preloads stay quiet.
+            if (onStaleResponse && fetchedFresh && !silent
+                && visibleGeneration === visibleRequestGeneration) {
+                try {
+                    onStaleResponse({
+                        stale: data?.__portfoliarrStale === true,
+                        period, isStaleFollowup,
+                    });
+                } catch { /* stale UI is best-effort */ }
+            }
 
             // Silent mode: fetch + cache only, don't repaint the chart.
             // Used by the pre-fetch loop to warm the cache without
@@ -3369,6 +3490,14 @@ function setupTimeframeChart(
     const profileBtn = document.getElementById("profile-btn");
     const dropdown = document.getElementById("profile-dropdown");
     if (!profileBtn || !dropdown) return;
+
+    // Log out (the POST form in the dropdown): drop this browser's summary
+    // snapshots before the session ends.
+    const logoutForm = typeof dropdown.querySelector === "function"
+        ? dropdown.querySelector("form") : null;
+    logoutForm?.addEventListener("submit", () => {
+        try { clearPortfolioSummarySnapshots(); } catch { /* best-effort */ }
+    });
 
     // --- Dropdown open/close ---
     profileBtn.addEventListener("click", () => {

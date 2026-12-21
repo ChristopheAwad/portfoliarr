@@ -69,8 +69,8 @@ def test_stock_page_ships_bottom_tab_bar(client):
     # undefined and the whole page dies. (A plain substring check for
     # 'class="has-bottom-tabs"' can't catch this — it still matches inside
     # the broken tag.)
-    assert '<body class="has-bottom-tabs" data-symbol="AAPL">' in html, (
-        "the <body> tag must be well-formed with has-bottom-tabs AND data-symbol"
+    assert '<body data-user-id="1" class="has-bottom-tabs" data-symbol="AAPL">' in html, (
+        "the <body> tag must be well-formed with data-user-id, has-bottom-tabs AND data-symbol"
     )
 
 

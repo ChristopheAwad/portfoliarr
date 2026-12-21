@@ -1,4 +1,6 @@
+import contextvars
 import getpass
+import gzip
 import hashlib
 import json
 import logging
@@ -57,6 +59,7 @@ from market_data import (
     get_fx_rate, get_fx_rate_on, get_price_on, PERIOD_MAP, get_volume_leaders
 )
 import db
+import market_data
 # Pure, thread-safe metrics sink. The route layer OWNS logging; market_data
 # and db only record durations into this store (see perf.py).
 import perf
@@ -161,6 +164,235 @@ except Exception:
 app.logger.info(
     "event=application_started log_level=%s database=initialized", LOG_LEVEL
 )
+
+
+# ---------------------------------------------------------------------------
+# Phase 1/2/3 helpers: submit-in-context, stale scope, hashed static assets.
+# These live in the route layer so they work even if market_data's own
+# helpers have not landed yet; when they exist they are preferred.
+# ---------------------------------------------------------------------------
+
+_stale_scope_var = contextvars.ContextVar(
+    "portfoliarr_stale_scope", default=None)
+
+
+def _submit(pool, fn, *args, **kwargs):
+    """Submit fn to pool with copied contextvars (fallback pool.submit)."""
+    helper = getattr(market_data, "submit_in_context", None)
+    if callable(helper):
+        try:
+            return helper(pool, fn, *args, **kwargs)
+        except TypeError:
+            pass
+    ctx = contextvars.copy_context()
+    return pool.submit(ctx.run, fn, *args, **kwargs)
+
+
+def _fetch_live_fx():
+    """Return (rate, error_type). Never raises; caller logs in main thread."""
+    try:
+        return get_fx_rate("USD", "CAD"), None
+    except Exception as exc:  # noqa: BLE001 - degraded, not fatal
+        return None, type(exc).__name__
+
+
+def _log_fx_degraded(operation, request_id, error_type):
+    if error_type:
+        app.logger.warning(
+            "event=market_fx_degraded request_id=%s operation=%s "
+            "pair=USDCAD error_type=%s",
+            request_id, operation, error_type,
+        )
+
+
+def _compute_static_hashes():
+    hashes = {}
+    folder = getattr(app, "static_folder", None)
+    if not folder:
+        return hashes
+    root = Path(folder)
+    if not root.is_dir():
+        return hashes
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(root).as_posix()
+            hashes[rel] = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    return hashes
+
+
+_STATIC_HASHES = _compute_static_hashes()
+
+
+@app.url_defaults
+def _add_static_version(endpoint, values):
+    if endpoint == "static" and "filename" in values and "v" not in values:
+        version = _STATIC_HASHES.get(values["filename"])
+        if version:
+            values["v"] = version
+
+
+@app.context_processor
+def _inject_user_context():
+    user = getattr(g, "user", None) if has_request_context() else None
+    if user is None:
+        return {"current_user_id": None, "initial_portfolios": None}
+    user_id = user.get("id") if isinstance(user, dict) else getattr(user, "id", None)
+    if user_id is None:
+        return {"current_user_id": None, "initial_portfolios": None}
+    try:
+        portfolios = db.get_portfolios(user_id)
+    except Exception:  # noqa: BLE001 - signed-in page must still render
+        portfolios = []
+    return {"current_user_id": user_id, "initial_portfolios": portfolios}
+
+
+@app.before_request
+def _open_stale_serving_scope():
+    allow_stale = request.endpoint not in (
+        "widget_summary", "widget_watchlist") and request.path not in (
+        "/api/widget/summary", "/api/widget/watchlist")
+    scope = None
+    cm = None
+    factory = getattr(market_data, "stale_serving_scope", None)
+    if callable(factory):
+        try:
+            cm = factory(allow_stale=allow_stale)
+            scope = cm.__enter__()
+        except Exception:  # noqa: BLE001 - fall back to local scope
+            cm = None
+            scope = None
+    if not isinstance(scope, dict):
+        scope = {"allow_stale": allow_stale, "served_stale": False}
+        cm = None
+    scope.setdefault("allow_stale", allow_stale)
+    scope.setdefault("served_stale", False)
+    g._stale_scope = scope
+    g._stale_cm = cm
+    g._stale_token = _stale_scope_var.set(scope)
+
+
+@app.teardown_request
+def _close_stale_serving_scope(exc=None):
+    token = getattr(g, "_stale_token", None)
+    if token is not None:
+        g._stale_token = None
+        try:
+            _stale_scope_var.reset(token)
+        except Exception:  # noqa: BLE001
+            pass
+    cm = getattr(g, "_stale_cm", None)
+    if cm is not None:
+        g._stale_cm = None
+        try:
+            cm.__exit__(type(exc), exc, exc.__traceback__ if exc else None)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_GZIP_MIMETYPES = frozenset({
+    "text/html", "text/css", "application/javascript", "text/javascript",
+    "application/json", "image/svg+xml", "text/plain",
+})
+
+
+def _accepts_gzip():
+    header = request.headers.get("Accept-Encoding", "") or ""
+    if not header:
+        return False
+    for part in header.split(","):
+        bits = [b.strip() for b in part.split(";")]
+        if not bits or bits[0].lower() != "gzip":
+            continue
+        for param in bits[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    if float(param[2:].strip()) <= 0:
+                        return False
+                except ValueError:
+                    pass
+        return True
+    return False
+
+
+def _apply_static_immutable(response):
+    if request.endpoint != "static" or response.status_code != 200:
+        return response
+    filename = request.view_args.get("filename") if request.view_args else None
+    version = request.args.get("v")
+    if filename and version and _STATIC_HASHES.get(filename) == version:
+        response.headers["Cache-Control"] = (
+            "public, max-age=31536000, immutable")
+    return response
+
+
+def _apply_stale_header(response):
+    scope = getattr(g, "_stale_scope", None) or _stale_scope_var.get()
+    if isinstance(scope, dict) and scope.get("served_stale"):
+        response.headers["X-Portfoliarr-Stale"] = "1"
+    return response
+
+
+def _apply_gzip(response):
+    if request.method == "HEAD" or response.status_code in (204, 304, 206):
+        return response
+    if response.status_code < 200 or response.status_code >= 500:
+        return response
+    if response.headers.get("Content-Encoding"):
+        return response
+    if getattr(response, "direct_passthrough", False):
+        response.direct_passthrough = False
+    if getattr(response, "is_streamed", False):
+        # Flask static files are a file wrapper, not a generator stream:
+        # reading them is safe once passthrough is off. Detect that case
+        # by falling through to get_data() below for direct_passthrough
+        # responses; genuinely streamed generators are skipped there.
+        _streamed_gen = getattr(response, "response", None)
+        if _streamed_gen is not None and not hasattr(_streamed_gen, "read") \
+                and not isinstance(_streamed_gen, (list, tuple)):
+            # file-wrapper objects expose read/seek; generators do not
+            try:
+                _is_file_like = hasattr(_streamed_gen, "seek")
+            except Exception:  # noqa: BLE001
+                _is_file_like = False
+            if not _is_file_like:
+                # Could still be a wrapped iterator over a file; only
+                # skip when it is a true generator/iterator without read.
+                if hasattr(_streamed_gen, "__next__"):
+                    return response
+    if (response.mimetype or "").lower() not in _GZIP_MIMETYPES:
+        return response
+    if not _accepts_gzip():
+        return response
+    try:
+        data = response.get_data()
+    except Exception:  # noqa: BLE001
+        try:
+            data = response.get_data(cache=True)  # newer Werkzeug
+        except Exception:  # noqa: BLE001
+            return response
+    if not data or len(data) < 1024:
+        return response
+    compressed = gzip.compress(data, compresslevel=6)
+    if len(compressed) >= len(data):
+        return response
+    etag_info = None
+    try:
+        etag_info = response.get_etag()
+    except Exception:  # noqa: BLE001
+        etag_info = None
+    response.set_data(compressed)
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["Content-Length"] = str(len(compressed))
+    try:
+        response.vary.add("Accept-Encoding")
+    except Exception:  # noqa: BLE001
+        existing = response.headers.get("Vary", "")
+        if "Accept-Encoding" not in existing:
+            response.headers["Vary"] = (
+                f"{existing}, Accept-Encoding" if existing else "Accept-Encoding")
+    if etag_info and etag_info[0]:
+        response.set_etag(f"{etag_info[0]}-gzip", etag_info[1])
+    return response
 
 
 def _bootstrap_session_secret():
@@ -966,6 +1198,10 @@ def log_request_duration(response):
         response.status_code, duration_ms, endpoint, bytes_sent,
     )
     _finish_telemetry_action(response.status_code)
+    response = _apply_stale_header(response)
+    _close_stale_serving_scope()
+    response = _apply_static_immutable(response)
+    response = _apply_gzip(response)
     # An after_request hook MUST return the response (modified or not) —
     # forgetting this breaks every route at once.
     return response
@@ -1199,7 +1435,7 @@ def _log_perf_summary(total):
         rows = by_name.get(name)
         if not rows:
             continue
-        counts = {"hit": 0, "miss": 0, "wait": 0}
+        counts = {"hit": 0, "miss": 0, "wait": 0, "stale": 0}
         miss_p95 = 0.0
         for row in rows:
             outcome = row["tags"].get("cache")
@@ -1207,13 +1443,15 @@ def _log_perf_summary(total):
                 counts[outcome] += row["count"]
             if outcome == "miss":
                 miss_p95 = max(miss_p95, row["p95_ms"])
-        calls = counts["hit"] + counts["miss"] + counts["wait"]
-        hit_rate = counts["hit"] / calls if calls else 0.0
+        calls = (counts["hit"] + counts["miss"] + counts["wait"]
+                 + counts["stale"])
+        cached = counts["hit"] + counts["stale"]
+        hit_rate = cached / calls if calls else 0.0
         app.logger.info(
-            "event=perf_summary cache=%s hit=%d miss=%d wait=%d "
+            "event=perf_summary cache=%s hit=%d miss=%d wait=%d stale=%d "
             "hit_rate=%.2f miss_p95_ms=%.1f",
             name, counts["hit"], counts["miss"], counts["wait"],
-            hit_rate, miss_p95,
+            counts["stale"], hit_rate, miss_p95,
         )
 
 
@@ -1806,9 +2044,10 @@ def portfolio_history():
             with ThreadPoolExecutor(
                 max_workers=min(len(missing_benchmarks), 8)
             ) as pool:
-                for symbol, history, error_type in pool.map(
-                    fetch_benchmark_history, missing_benchmarks
-                ):
+                _futures = [_submit(pool, fetch_benchmark_history, s)
+                            for s in missing_benchmarks]
+                for _fut in _futures:
+                    symbol, history, error_type = _fut.result()
                     if not history:
                         benchmark_errors[symbol] = (
                             f"no history available for {symbol}"
@@ -1890,20 +2129,30 @@ def portfolio_history():
             # flatten the line. The log separates the two.
             return symbol, {}, type(exc).__name__
 
+    currency_by_symbol = {}
+    for tx in transactions:
+        currency_by_symbol.setdefault(tx["ticker"], tx["currency"])
+    _fx_needed_hist = any(c == "USD" for c in currency_by_symbol.values())
     histories = {}
     history_failures = []
-    with ThreadPoolExecutor(
-        max_workers=min(len(unique_symbols), 8)
-    ) as pool:
-        # pool.map yields results in INPUT order (not completion order),
-        # so `histories` ends up keyed in the same deterministic order
-        # the serial loop produced — nothing downstream can tell the
-        # difference except the clock.
-        for symbol, history, error_type in pool.map(fetch_history,
-                                                    unique_symbols):
+    live_rate = None
+    _fx_error_hist = None
+    _fx_prefetched_hist = False
+    _hist_workers = min(8, len(unique_symbols) + (1 if _fx_needed_hist else 0))
+    with ThreadPoolExecutor(max_workers=max(1, _hist_workers)) as pool:
+        _fx_fut_hist = _submit(pool, _fetch_live_fx) if _fx_needed_hist else None
+        if _fx_needed_hist:
+            _fx_prefetched_hist = True
+        _futures = [_submit(pool, fetch_history, s) for s in unique_symbols]
+        for _fut in _futures:
+            symbol, history, error_type = _fut.result()
             histories[symbol] = history
             if error_type is not None:
                 history_failures.append((symbol, error_type))
+        if _fx_fut_hist is not None:
+            live_rate, _fx_error_hist = _fx_fut_hist.result()
+    if _fx_prefetched_hist:
+        _log_fx_degraded("portfolio_history", g.request_id, _fx_error_hist)
 
     _log_aggregate_degradation(
         "market_history_degraded", "portfolio_history", len(unique_symbols),
@@ -1920,30 +2169,12 @@ def portfolio_history():
     # ticker's currency comes from the LEDGER FACTS (stored at insert
     # time) — no quotes needed here, this route deliberately prices from
     # historical closes alone.
-    currency_by_symbol = {}
-    for tx in transactions:
-        currency_by_symbol.setdefault(tx["ticker"], tx["currency"])
-
-    # ONE live USDCAD rate per request, fetched only when a held ticker
-    # actually trades in USD (a CAD-only portfolio makes no FX call). The
-    # rate applies FLAT to every point — history is context, not a sell
-    # price, so a per-point historical rate was deliberately skipped. If
-    # the rate is unavailable, USD tickers contribute 0: no honest CAD
-    # number, no fake 1:1 rate.
+    # live_rate was prefetched alongside histories above (USD rows only);
+    # a failed prefetched call is never retried.
     usd_tickers = sorted(
         symbol for symbol, currency in currency_by_symbol.items()
         if currency == "USD"
     )
-    live_rate = None
-    if usd_tickers:
-        try:
-            live_rate = get_fx_rate("USD", "CAD")
-        except Exception as exc:
-            app.logger.warning(
-                "event=market_fx_degraded request_id=%s "
-                "operation=portfolio_history pair=USDCAD error_type=%s",
-                g.request_id, type(exc).__name__,
-            )
 
     # The x-axis = the union of every ticker's trading days, ascending.
     # Build a set first (O(1) membership), then sort once.
@@ -2629,27 +2860,36 @@ def _portfolio_summary_data(portfolio_id, request_id):
     ]
     quotes = {}
     quote_failures = []
-    if fetch_symbols:
-        with ThreadPoolExecutor(
-            max_workers=min(len(fetch_symbols), 8)
-        ) as pool:
-            for symbol, quote, error_type in pool.map(fetch_summary_quote,
-                                                      fetch_symbols):
+    _fx_needed_summary = any(
+        tx["currency"] == "USD"
+        and tx["ticker"] not in unsupported_tx_currency
+        for tx in transactions
+    )
+    live_rate = None
+    _fx_error_summary = None
+    _fx_prefetched_summary = False
+    if fetch_symbols or _fx_needed_summary:
+        _workers = min(8, len(fetch_symbols) + (1 if _fx_needed_summary else 0))
+        with ThreadPoolExecutor(max_workers=max(1, _workers)) as pool:
+            _fx_fut = _submit(pool, _fetch_live_fx) if _fx_needed_summary else None
+            if _fx_needed_summary:
+                _fx_prefetched_summary = True
+            _futures = [_submit(pool, fetch_summary_quote, s) for s in fetch_symbols]
+            for _fut in _futures:
+                symbol, quote, error_type = _fut.result()
                 quotes[symbol] = quote
                 if error_type is not None:
                     quote_failures.append((symbol, error_type))
+            if _fx_fut is not None:
+                live_rate, _fx_error_summary = _fx_fut.result()
+    if _fx_prefetched_summary:
+        _log_fx_degraded("portfolio_summary", request_id, _fx_error_summary)
 
     _log_aggregate_degradation(
         "market_quotes_degraded", "portfolio_summary", len(fetch_symbols),
         len(fetch_symbols) - len(quote_failures), quote_failures,
     )
 
-    # ONE live USDCAD rate for the whole response — fetched only when
-    # something actually needs converting (a USD-priced holding, or an
-    # unrated cost needing the fallback). A CAD-only portfolio makes no
-    # FX call at all. If the rate is unavailable, USD holdings join
-    # "unpriced": without it there is no honest CAD number, and a fake
-    # 1:1 rate would quietly misstate the whole portfolio.
     def _snapped_unrated_cost(symbol):
         value = cost_unrated.get(symbol, 0.0)
         return 0.0 if abs(value) <= FLAT_QTY_TOL else value
@@ -2662,16 +2902,12 @@ def _portfolio_summary_data(portfolio_id, request_id):
         for symbol, quote in quotes.items()
         if symbol not in unsupported_tx_currency
     )
-    live_rate = None
-    if needs_live_rate:
-        try:
-            live_rate = get_fx_rate("USD", "CAD")
-        except Exception as exc:
-            app.logger.warning(
-                "event=market_fx_degraded request_id=%s "
-                "operation=portfolio_summary pair=USDCAD error_type=%s",
-                request_id, type(exc).__name__,
-            )
+    if needs_live_rate and not _fx_prefetched_summary:
+        # Quote currency differed from stored and was not prefetched.
+        live_rate, _fx_err = _fetch_live_fx()
+        _log_fx_degraded("portfolio_summary", request_id, _fx_err)
+    elif needs_live_rate and _fx_prefetched_summary:
+        pass  # never retry a failed prefetched FX call
 
     # Pass 2 — price the priced slice in CAD. held == 0 (fully-sold
     # ticker) contributes 0 to value and day move, but its net cost still
@@ -3863,8 +4099,11 @@ def portfolio_allocation():
     # ── PASS 1: fold transactions into per-ticker net quantities ─────────
     transactions = db.get_transactions(g.portfolio_id)
     net_qty = {}
+    _unsupported_stored_alloc = set()
     for tx in transactions:
         symbol = tx["ticker"]
+        if tx.get("currency") not in ("USD", "CAD"):
+            _unsupported_stored_alloc.add(symbol)
         sign = 1 if tx["transaction_type"] == "BUY" else -1
         net_qty[symbol] = net_qty.get(symbol, 0) + sign * tx["qty"]
 
@@ -3884,39 +4123,75 @@ def portfolio_allocation():
         except Exception as exc:
             return symbol, None, type(exc).__name__
 
+    def fetch_alloc_profile(symbol):
+        try:
+            return symbol, get_profile(symbol), None
+        except Exception as exc:
+            return symbol, None, type(exc).__name__
+
     quotes = {}
     quote_failures = []
+    profiles = {}
+    profile_failures_all = []
     ordered_longs = sorted(longs)
+    _profile_candidates_alloc = (
+        [s for s in ordered_longs
+         if profile_field is not None and s not in _unsupported_stored_alloc]
+        if profile_field is not None else [])
+    _fx_needed_alloc = any(
+        tx.get("currency") == "USD" and tx["ticker"] in longs
+        and tx["ticker"] not in _unsupported_stored_alloc
+        for tx in transactions)
+    live_rate = None
+    _fx_error_alloc = None
+    _fx_prefetched_alloc = False
+    _total_tasks_alloc = (len(ordered_longs) + len(_profile_candidates_alloc)
+                          + (1 if _fx_needed_alloc else 0))
     with ThreadPoolExecutor(
-        max_workers=min(len(ordered_longs), 8)
+        max_workers=max(1, min(8, _total_tasks_alloc))
     ) as pool:
-        for symbol, quote, error_type in pool.map(fetch_alloc_quote,
-                                                  ordered_longs):
-            quotes[symbol] = quote
+        _fx_fut_alloc = _submit(pool, _fetch_live_fx) if _fx_needed_alloc else None
+        if _fx_needed_alloc:
+            _fx_prefetched_alloc = True
+        _quote_futs_alloc = {}
+        _profile_futs_alloc = {}
+        # Interleave quote/profile submissions so neither starves.
+        _qi = 0
+        _pi = 0
+        while _qi < len(ordered_longs) or _pi < len(_profile_candidates_alloc):
+            if _qi < len(ordered_longs):
+                _s = ordered_longs[_qi]; _qi += 1
+                _quote_futs_alloc[_s] = _submit(pool, fetch_alloc_quote, _s)
+            if _pi < len(_profile_candidates_alloc):
+                _s2 = _profile_candidates_alloc[_pi]; _pi += 1
+                _profile_futs_alloc[_s2] = _submit(pool, fetch_alloc_profile, _s2)
+        for symbol in ordered_longs:
+            _sym, quote, error_type = _quote_futs_alloc[symbol].result()
+            quotes[_sym] = quote
             if error_type is not None:
-                quote_failures.append((symbol, error_type))
+                quote_failures.append((_sym, error_type))
+        for symbol, _pfut in _profile_futs_alloc.items():
+            _sym2, profile, error_type2 = _pfut.result()
+            profiles[_sym2] = profile
+            if error_type2 is not None:
+                profile_failures_all.append((_sym2, error_type2))
+        if _fx_fut_alloc is not None:
+            live_rate, _fx_error_alloc = _fx_fut_alloc.result()
+    if _fx_prefetched_alloc:
+        _log_fx_degraded("allocation", g.request_id, _fx_error_alloc)
 
     _log_aggregate_degradation(
         "market_quotes_degraded", "allocation", len(ordered_longs),
         len(ordered_longs) - len(quote_failures), quote_failures,
     )
 
-    # ONE live USDCAD rate — demanded by the QUOTE's currency, the same
-    # live truth the summary uses. No rate is fetched for a CAD-only base.
     needs_live_rate = any(
         quote is not None and quote.get("currency") == "USD"
         for quote in quotes.values()
     )
-    live_rate = None
-    if needs_live_rate:
-        try:
-            live_rate = get_fx_rate("USD", "CAD")
-        except Exception as exc:
-            app.logger.warning(
-                "event=market_fx_degraded request_id=%s operation=allocation "
-                "pair=USDCAD error_type=%s",
-                g.request_id, type(exc).__name__,
-            )
+    if needs_live_rate and not _fx_prefetched_alloc:
+        live_rate, _fx_err_alloc = _fetch_live_fx()
+        _log_fx_degraded("allocation", g.request_id, _fx_err_alloc)
 
     base = []
     excluded = []
@@ -3935,35 +4210,16 @@ def portfolio_allocation():
     if not base:
         return zero_base_reply(excluded)
 
-    # ── PASS 2.5: prefetch metadata in parallel (base members only) ──────
-    # A profile failure records None here; classification turns that into
-    # an Unknown wedge. It never removes the holding from the base.
-    profile_pool = ([entry["ticker"] for entry in base]
-                    if profile_field is not None else [])
-
-    profiles = {}
-    if profile_pool:
-
-        def fetch_alloc_profile(symbol):
-            try:
-                return symbol, get_profile(symbol), None
-            except Exception as exc:
-                return symbol, None, type(exc).__name__
-
-        profile_failures = []
-        with ThreadPoolExecutor(
-            max_workers=min(len(profile_pool), 8)
-        ) as pool:
-            for symbol, profile, error_type in pool.map(fetch_alloc_profile,
-                                                        profile_pool):
-                profiles[symbol] = profile
-                if error_type is not None:
-                    profile_failures.append((symbol, error_type))
-
+    # Profiles were prefetched alongside quotes/FX above. Log degradation
+    # only for base members (the historical attempted/succeeded meaning).
+    if profile_field is not None and base:
+        _base_tickers_alloc = {e["ticker"] for e in base}
+        _profile_failures_base = [
+            f for f in profile_failures_all if f[0] in _base_tickers_alloc]
         _log_aggregate_degradation(
-            "market_profile_degraded", "allocation", len(profile_pool),
-            len(profile_pool) - len(profile_failures), profile_failures,
-            dimension=by,
+            "market_profile_degraded", "allocation", len(_base_tickers_alloc),
+            len(_base_tickers_alloc) - len(_profile_failures_base),
+            _profile_failures_base, dimension=by,
         )
 
     # ── PASS 2.7: manual overrides (assignable dimensions only) ─────────
@@ -4255,48 +4511,45 @@ def _watchlist_quotes_payload(user_id, request_id, operation, for_widget=False):
     # Fetch all watchlist symbols in parallel — each needs a quote + name,
     # both independent yfinance calls. Threading cuts wall time from
     # N×(quote+name) sequential to ~1×slowest pair.
-    def fetch_watchlist_symbol(symbol):
+    def fetch_quote_only(symbol):
         try:
-            # Keep route decoration local even though the market layer also
-            # returns defensive copies; this makes ownership explicit here.
-            quote = dict(get_quote(symbol))
+            return symbol, dict(get_quote(symbol)), None
         except Exception as exc:
-            # Same per-symbol resilience as the market overview: a dead
-            # symbol just won't appear in "quotes"; its row gap-fills to "—".
-            return symbol, None, type(exc).__name__, None
+            return symbol, None, type(exc).__name__
 
-        if for_widget:
-            # No "name" key at all on the widget payload (deliberate
-            # divergence above): the widget shows bare symbols.
-            return symbol, quote, None, None
-
-        name_error = None
+    def fetch_name_only(symbol):
         try:
-            quote["name"] = get_name(symbol)
+            return symbol, get_name(symbol), None
         except Exception as exc:
-            # A missing name shouldn't sink the whole row — the frontend
-            # falls back to showing just the symbol. TIER 1 at DEBUG:
-            # this fires often (Yahoo's heavier metadata endpoint is
-            # flaky), so warning level would bury the interesting lines.
-            name_error = type(exc).__name__
-            quote["name"] = None
-
-        return symbol, quote, None, name_error
+            return symbol, None, type(exc).__name__
 
     quotes_map = {}
     quote_failures = []
     name_failures = []
-    with ThreadPoolExecutor(
-        max_workers=min(len(symbols), 8)
-    ) as pool:
-        for symbol, quote, quote_error, name_error in pool.map(
-                fetch_watchlist_symbol, symbols):
-            if quote is not None:
-                quotes_map[symbol] = quote
+    _tasks = len(symbols) if for_widget else len(symbols) * 2
+    with ThreadPoolExecutor(max_workers=min(8, _tasks)) as pool:
+        _q_futs = {}
+        _n_futs = {}
+        for symbol in symbols:
+            _q_futs[symbol] = _submit(pool, fetch_quote_only, symbol)
+            if not for_widget:
+                _n_futs[symbol] = _submit(pool, fetch_name_only, symbol)
+        _name_results = {}
+        for symbol, _nf in _n_futs.items():
+            _name_results[symbol] = _nf.result()
+        for symbol, _qf in _q_futs.items():
+            _sym, quote, quote_error = _qf.result()
             if quote_error is not None:
-                quote_failures.append((symbol, quote_error))
-            if name_error is not None:
-                name_failures.append((symbol, name_error))
+                quote_failures.append((_sym, quote_error))
+                continue
+            if not for_widget:
+                _nsym, name_value, name_error = _name_results.get(symbol, (symbol, None, None))
+                if name_error is not None:
+                    name_failures.append((_nsym, name_error))
+                    quote["name"] = None
+                else:
+                    quote["name"] = name_value
+            quotes_map[_sym] = quote
 
     _log_aggregate_degradation(
         "market_quotes_degraded", operation, len(symbols), len(quotes_map),
@@ -4790,41 +5043,39 @@ def list_transactions():
 
     quotes = {}
     quote_failures = []
-    if unique_symbols:
-        with ThreadPoolExecutor(
-            max_workers=min(len(unique_symbols), 8)
-        ) as pool:
-            for symbol, quote, error_type in pool.map(
-                    fetch_tx_quote, unique_symbols):
+    _fx_needed_tx = display == "CAD" and any(
+        tx["currency"] == "USD" for tx in transactions)
+    live_rate = None
+    _fx_error_tx = None
+    _fx_prefetched_tx = False
+    if unique_symbols or _fx_needed_tx:
+        _workers_tx = min(8, len(unique_symbols) + (1 if _fx_needed_tx else 0))
+        with ThreadPoolExecutor(max_workers=max(1, _workers_tx)) as pool:
+            _fx_fut_tx = _submit(pool, _fetch_live_fx) if _fx_needed_tx else None
+            if _fx_needed_tx:
+                _fx_prefetched_tx = True
+            _futures_tx = [_submit(pool, fetch_tx_quote, s) for s in unique_symbols]
+            for _fut_tx in _futures_tx:
+                symbol, quote, error_type = _fut_tx.result()
                 quotes[symbol] = quote
                 if quote is None:
                     quote_failures.append((symbol, error_type))
-
+            if _fx_fut_tx is not None:
+                live_rate, _fx_error_tx = _fx_fut_tx.result()
+    if _fx_prefetched_tx:
+        _log_fx_degraded("transaction_list", g.request_id, _fx_error_tx)
     if quote_failures:
         _log_aggregate_degradation(
             "market_quotes_degraded", "transaction_list",
             len(unique_symbols), len(unique_symbols) - len(quote_failures),
             quote_failures,
         )
-
-    # ONE live USDCAD rate per response, fetched only in CAD mode AND only
-    # when a quoted USD holding needs it (native mode and CAD-only
-    # portfolios never pay for FX). If it fails, USD rows degrade to
-    # native display below — converted-by-default is a convenience, never
-    # a correctness requirement.
-    live_rate = None
-    if display == "CAD" and any(
+    if display == "CAD" and not _fx_prefetched_tx and any(
         quote is not None and quote["currency"] == "USD"
         for quote in quotes.values()
     ):
-        try:
-            live_rate = get_fx_rate("USD", "CAD")
-        except Exception as exc:
-            app.logger.warning(
-                "event=market_fx_degraded request_id=%s "
-                "operation=transaction_list pair=USDCAD error_type=%s",
-                g.request_id, type(exc).__name__,
-            )
+        live_rate, _fx_err_tx = _fetch_live_fx()
+        _log_fx_degraded("transaction_list", g.request_id, _fx_err_tx)
 
     for tx in transactions:
         quote = quotes[tx["ticker"]]
@@ -6003,33 +6254,39 @@ def stock_quote(symbol):
     # symbol from the URL: "aapl" and "AAPL" must hit the same cache slot.
     symbol = symbol.strip().upper()
 
-    try:
-        # Decorate a route-owned object. The market layer already returns a
-        # defensive copy, and this keeps that ownership boundary explicit.
-        quote = dict(get_quote(symbol))
-    except Exception:
-        # TIER 1 at INFO, no traceback: an unquotable symbol on a page the
-        # user navigated to is usually a typo or a delisted ticker —
-        # expected client behavior; the symbol string IS the story.
-        app.logger.info(
-            "event=quote_unavailable request_id=%s operation=stock_quote "
-            "symbol=%r",
-            g.request_id, symbol,
-        )
-        return jsonify({"error": f"unknown or unquotable symbol: {symbol}"}), 404
+    def _sq_quote():
+        try:
+            return dict(get_quote(symbol)), None
+        except Exception as exc:
+            return None, type(exc).__name__
 
-    try:
-        quote["name"] = get_name(symbol)
-    except Exception as exc:
-        # A missing name must not sink the quote — TIER 1 at DEBUG, same
-        # rule as the watchlist route (this endpoint is the flaky one).
+    def _sq_name():
+        try:
+            return get_name(symbol), None
+        except Exception as exc:
+            return None, type(exc).__name__
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        _quote_fut = _submit(pool, _sq_quote)
+        _name_fut = _submit(pool, _sq_name)
+        quote, _quote_err = _quote_fut.result()
+        if quote is None:
+            app.logger.info(
+                "event=quote_unavailable request_id=%s operation=stock_quote "
+                "symbol=%r",
+                g.request_id, symbol,
+            )
+            return jsonify({"error": f"unknown or unquotable symbol: {symbol}"}), 404
+        name_value, name_error = _name_fut.result()
+    if name_error is not None:
         app.logger.debug(
             "event=market_name_unavailable request_id=%s operation=stock_quote "
             "symbol=%r error_type=%s",
-            g.request_id, symbol, type(exc).__name__,
+            g.request_id, symbol, name_error,
         )
         quote["name"] = None
-
+    else:
+        quote["name"] = name_value
     return jsonify(quote)
 
 
@@ -6501,6 +6758,64 @@ def _dispatch(argv):
     print("usage: python app.py assign-owner <username>", file=sys.stderr)
     print("usage: python app.py rotate-session-secret", file=sys.stderr)
     return 1
+
+
+def _collect_warm_targets():
+    """Bounded symbols for the opt-in cache warmer."""
+    seen = []
+    seen_set = set()
+
+    def add(symbol):
+        if symbol and symbol not in seen_set and len(seen) < 120:
+            seen_set.add(symbol)
+            seen.append(symbol)
+
+    add("USDCAD=X")
+    for symbol in INDEX_SYMBOLS:
+        add(symbol)
+    try:
+        users = db.get_users()
+    except Exception:  # noqa: BLE001
+        users = []
+    for user in users or []:
+        user_id = user.get("id") if isinstance(user, dict) else None
+        if user_id is None:
+            continue
+        try:
+            portfolios = db.get_portfolios(user_id)
+        except Exception:  # noqa: BLE001
+            continue
+        for portfolio in portfolios or []:
+            try:
+                txs = db.get_transactions(portfolio["id"])
+            except Exception:  # noqa: BLE001
+                continue
+            net = {}
+            for tx in txs or []:
+                sign = 1 if tx.get("transaction_type") == "BUY" else -1
+                net[tx.get("ticker")] = net.get(tx.get("ticker"), 0) + sign * (tx.get("qty") or 0)
+            for symbol, qty in net.items():
+                if abs(qty) > FLAT_QTY_TOL:
+                    add(symbol)
+    return seen
+
+
+def _get_warm_targets():
+    return _collect_warm_targets()
+
+
+if os.getenv("PORTFOLIARR_CACHE_WARMER") == "1":
+    _starter = getattr(market_data, "start_cache_warmer", None)
+    if callable(_starter):
+        try:
+            _starter(_get_warm_targets)
+        except TypeError:
+            try:
+                _starter(_collect_warm_targets())
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # This guard only runs the block when app.py is executed directly, not

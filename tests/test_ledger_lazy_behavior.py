@@ -9,6 +9,7 @@ controls fetch completion order in the browser.
 import json
 import mimetypes
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -44,7 +45,15 @@ if __name__ != "__main__":
         if probe is None or probe.returncode:
             pytest.skip("system Python has no Playwright installation")
         page_html = tmp_path / "ledger.html"
-        page_html.write_text(client.get("/ledger").get_data(as_text=True))
+        # Strip embedded initial-portfolios so this harness can drive its own
+        # mocked /api/portfolios replies (two portfolios, empty list, failure).
+        html_text = re.sub(
+            r'<script id="initial-portfolios"[^>]*>.*?</script>',
+            "",
+            client.get("/ledger").get_data(as_text=True),
+            flags=re.DOTALL,
+        )
+        page_html.write_text(html_text)
         result = subprocess.run(
             [str(SYSTEM_PYTHON), str(Path(__file__).resolve()),
              scenario, str(page_html)],

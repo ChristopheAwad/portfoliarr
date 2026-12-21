@@ -202,7 +202,18 @@
                 report("The typed name does not match.");
                 return;
             }
-            await mutate(`/api/portfolios/${id}`, "DELETE", { name });
+            const deleted = await mutate(`/api/portfolios/${id}`, "DELETE", { name });
+            if (deleted) {
+                const userId = (typeof getCurrentUserId === "function")
+                    ? getCurrentUserId() : null;
+                if (typeof removePortfolioSummarySnapshot === "function") {
+                    removePortfolioSummarySnapshot(userId, id);
+                } else if (userId) {
+                    try {
+                        localStorage.removeItem(`portfoliarr_summary_v1:${userId}:${id}`);
+                    } catch { /* best-effort */ }
+                }
+            }
         }
     });
     document.addEventListener("portfoliolistchange", render);
@@ -814,6 +825,7 @@
             let hit = 0;
             let miss = 0;
             let wait = 0;
+            let stale = 0;
             let missP95 = 0;
             for (const item of rows) {
                 const outcome = item.tags.cache;
@@ -824,12 +836,15 @@
                     missP95 = Math.max(missP95, item.p95_ms);
                 } else if (outcome === "wait") {
                     wait += item.count;
+                } else if (outcome === "stale") {
+                    stale += item.count;
                 }
             }
-            const calls = hit + miss + wait;
-            const rate = calls ? Math.round((hit / calls) * 100) : 0;
+            const calls = hit + miss + wait + stale;
+            const rate = calls ? Math.round(((hit + stale) / calls) * 100) : 0;
+            const staleNote = stale > 0 ? ` · stale ${stale}` : "";
             cacheLines.push(row(name.replace("market.", ""),
-                `${rate}% cached · miss p95 ${ms(missP95)}`));
+                `${rate}% cached${staleNote} · miss p95 ${ms(missP95)}`));
         }
         if (cacheLines.length) {
             readout.append(heading("Market data cache"));

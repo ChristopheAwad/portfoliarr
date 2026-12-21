@@ -470,8 +470,8 @@ def to_markdown(report):
         "",
         "## Market cache (process lifetime)",
         "",
-        "| operation | hit | miss | wait | hit rate | miss p95 ms |",
-        "|---|---|---|---|---|---|",
+        "| operation | hit | miss | wait | stale | hit rate | miss p95 ms |",
+        "|---|---|---|---|---|---|---|",
     ]
     for name in ("market.get_quote", "market.get_history", "market.get_name",
                  "market.get_profile", "market.get_financials",
@@ -480,7 +480,7 @@ def to_markdown(report):
                 if row["name"] == name]
         if not rows:
             continue
-        counts = {"hit": 0, "miss": 0, "wait": 0}
+        counts = {"hit": 0, "miss": 0, "wait": 0, "stale": 0}
         miss_p95 = 0.0
         for row in rows:
             outcome = row["tags"].get("cache")
@@ -492,7 +492,7 @@ def to_markdown(report):
         rate = f"{counts['hit'] / calls * 100:.0f}%" if calls else "-"
         lines.append(
             f"| {name} | {counts['hit']} | {counts['miss']} | "
-            f"{counts['wait']} | {rate} | {miss_p95} |")
+            f"{counts['wait']} | {counts['stale']} | {rate} | {miss_p95} |")
 
     lines.append("")
     return "\n".join(lines)

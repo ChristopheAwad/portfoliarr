@@ -370,8 +370,10 @@ async def run(server):
                 await route.continue_()
         await context.route(re.compile(r'^https?://'), route_request)
         page = await context.new_page()
+        # Embedded boot makes no /api/portfolios request; the summary fetch
+        # is the first portfolio-scoped signal that startup was not blocked.
         page.on('request', lambda req: portfolios_requested.set()
-                if urlsplit(req.url).path == '/api/portfolios' else None)
+                if urlsplit(req.url).path == '/api/portfolio/summary' else None)
         page.on('pageerror', lambda exc: errors.append(str(exc)))
         try:
             await page.goto(server.base + '/', wait_until='commit')

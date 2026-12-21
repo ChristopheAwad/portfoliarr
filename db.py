@@ -495,6 +495,22 @@ def init():
             """
         )
 
+        # Best-effort persisted market metadata (#134): slow-changing
+        # Yahoo facts (names, base profiles, fund mixes) survive a restart.
+        # `kind` names the fact, `value_json` is its JSON encoding, and
+        # `updated_at` is epoch seconds so TTL checks are plain subtraction.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS market_metadata (
+                kind       TEXT NOT NULL,
+                symbol     TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (kind, symbol)
+            )
+            """
+        )
+
         # Both settings are prepared INSIDE this migration transaction: a
         # user id must never be reused after its row is deleted, and the
         # session secret cutover must happen exactly once.
@@ -683,6 +699,70 @@ def delete_classification_overrides(symbol):
 def _utc_now_iso():
     """The current UTC time as an ISO-8601 string (SQLite has no type)."""
     return datetime.now(timezone.utc).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# MARKET METADATA (#134) — best-effort disk persistence for slow-changing
+# market facts. These helpers NEVER raise: a locked/missing/corrupt DB
+# must not break a market request that would otherwise succeed from Yahoo.
+# ---------------------------------------------------------------------------
+
+def get_market_metadata(kind, symbol, max_age_seconds):
+    """Return the parsed JSON value for (kind, symbol) if fresh, else None.
+
+    Fresh means the row exists and `time.time() - updated_at <=
+    max_age_seconds`. Any sqlite3/JSON/OS error is logged and yields None.
+    """
+    try:
+        with _connection() as conn:
+            row = conn.execute(
+                "SELECT value_json, updated_at FROM market_metadata"
+                " WHERE kind = ? AND symbol = ?",
+                (kind, symbol),
+            ).fetchone()
+        if row is None:
+            return None
+        if time.time() - float(row[1]) > max_age_seconds:
+            return None
+        return json.loads(row[0])
+    except Exception:
+        logger.warning(
+            "market_metadata_get_failed kind=%s symbol=%s", kind, symbol,
+            exc_info=True)
+        return None
+
+
+def set_market_metadata(kind, symbol, value):
+    """Persist `value` as JSON for (kind, symbol). True on success.
+
+    Any sqlite3/JSON/OS error is logged and yields False (never raises).
+    """
+    try:
+        payload = json.dumps(value)
+        with _connection() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO market_metadata"
+                " (kind, symbol, value_json, updated_at)"
+                " VALUES (?, ?, ?, ?)",
+                (kind, symbol, payload, time.time()),
+            )
+        return True
+    except Exception:
+        logger.warning(
+            "market_metadata_set_failed kind=%s symbol=%s", kind, symbol,
+            exc_info=True)
+        return False
+
+
+def clear_market_metadata():
+    """Delete every market_metadata row (best-effort). True on success."""
+    try:
+        with _connection() as conn:
+            conn.execute("DELETE FROM market_metadata")
+        return True
+    except Exception:
+        logger.warning("market_metadata_clear_failed", exc_info=True)
+        return False
 
 
 # ---------------------------------------------------------------------------

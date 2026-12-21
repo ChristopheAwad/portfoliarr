@@ -1131,6 +1131,18 @@ with tempfile.TemporaryDirectory(prefix='portfolio-recovery-') as tmp:
                                       content_type='application/json',
                                       body='[]' if failure == 'empty' else '{}')
                 context.route('**/api/portfolios', portfolios)
+                # The embedded boot script must be stripped to force the
+                # network fallback this failure scenario exercises.
+                strip_embedded = {'enabled': True}
+                def strip_document(route):
+                    if strip_embedded['enabled'] and route.request.resource_type == 'document':
+                        resp = route.fetch()
+                        body = re.sub(r'<script id="initial-portfolios"[^>]*>.*?</script>', '', resp.text(), flags=re.S)
+                        headers = {k: v for k, v in resp.headers.items() if k.lower() != 'content-length'}
+                        route.fulfill(status=resp.status, headers=headers, body=body)
+                    else:
+                        route.fallback()
+                context.route('**/*', strip_document)
                 context.add_init_script('''window.recoveryChanges=[];
                     document.addEventListener('portfoliochange', e => recoveryChanges.push(e.detail));''')
                 page = context.new_page(); errors = []
@@ -1165,6 +1177,9 @@ with tempfile.TemporaryDirectory(prefix='portfolio-recovery-') as tmp:
 
                 # Normal startup must not emit a recovery event or launch the
                 # scoped loaders twice. Preloads use other history periods.
+                # With the embedded script present, boot makes NO
+                # /api/portfolios request at all.
+                strip_embedded['enabled'] = False
                 normal = context.new_page(); seen = []
                 normal.on('request', lambda request: seen.append(request.url))
                 normal.goto(server.base + path, wait_until='networkidle')
@@ -1181,7 +1196,7 @@ with tempfile.TemporaryDirectory(prefix='portfolio-recovery-') as tmp:
                     assert sum('/api/portfolio/position?' in url for url in seen) == 1, seen
                 else:
                     normal.wait_for_function("document.querySelector('#portfolio-list').textContent.includes('Main')")
-                assert sum(url.endswith('/api/portfolios') for url in seen) == 1, seen
+                assert sum(url.endswith('/api/portfolios') for url in seen) == 0, seen
                 assert normal.evaluate('window.recoveryChanges') == []
 
                 # A later empty list must clear every old scoped view. Online
@@ -1314,6 +1329,15 @@ with tempfile.TemporaryDirectory(prefix='portfolio-recovery-') as tmp:
             context.route(re.compile(r'^https://'), lambda route: route.abort())
             context.route('**/api/portfolios', lambda route: route.fulfill(
                 status=503, content_type='application/json', body='{}'))
+            def strip_race_document(route):
+                if route.request.resource_type == 'document':
+                    resp = route.fetch()
+                    body = re.sub(r'<script id="initial-portfolios"[^>]*>.*?</script>', '', resp.text(), flags=re.S)
+                    headers = {k: v for k, v in resp.headers.items() if k.lower() != 'content-length'}
+                    route.fulfill(status=resp.status, headers=headers, body=body)
+                else:
+                    route.fallback()
+            context.route('**/*', strip_race_document)
             context.add_init_script('''window.recoveryChanges=[];
                 document.addEventListener('portfoliochange', e => recoveryChanges.push(e.detail));''')
             page = context.new_page()

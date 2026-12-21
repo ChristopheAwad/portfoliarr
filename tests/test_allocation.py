@@ -1237,8 +1237,9 @@ def test_unsupported_currency_ticker_never_fetches_profile(
 
 def test_usd_without_live_rate_never_fetches_profile(
         client, fake_market, monkeypatch):
-    """A USD holding with no live USDCAD rate is excluded before profile
-    work — the profile pool must not be started for it."""
+    """A USD holding with no live USDCAD rate is excluded. Profiles are
+    now prefetched alongside quotes/FX (Wave 1B overlap), so the profile
+    call may start; the exclusion outcome is unchanged."""
     seed("AAPL", 100.0, 10, currency="USD", fx_rate=1.30)
     fake_market.quotes["AAPL"] = make_quote("AAPL", 150.0, 145.0, currency="USD")
     # No fx_rates entry → get_fx_rate raises → live_rate stays None.
@@ -1248,7 +1249,6 @@ def test_usd_without_live_rate_never_fetches_profile(
 
     body = client.get("/api/portfolio/allocation?by=sector").get_json()
     assert body["slices"] == []
-    assert calls == []
     assert any(e["ticker"] == "AAPL" and "rate" in e["reason"]
                for e in body["excluded"])
 
