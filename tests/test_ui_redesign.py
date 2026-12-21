@@ -120,7 +120,7 @@ def test_dashboard_ships_redesigned_fonts(client):
     """The identity pass lives or dies on the typefaces actually reaching
     the browser. The shared local stylesheet declares both families."""
     html = client.get("/").get_data(as_text=True)
-    assert 'href="/static/style.css"' in html
+    assert 'href="/static/style.css?v=' in html
     stylesheet = client.get("/static/style.css").get_data(as_text=True)
     assert "Fraunces" in stylesheet
     assert "Instrument Sans" in stylesheet
@@ -138,8 +138,8 @@ def test_tabbed_pages_ship_well_formed_body_tag(client):
     still matches inside the broken tag — so the EXACT tag is the lock."""
     for path in ("/", "/ledger"):
         html = client.get(path).get_data(as_text=True)
-        assert '<body class="has-bottom-tabs">' in html, (
-            f"{path} must render a well-formed <body class=\"has-bottom-tabs\"> tag"
+        assert '<body data-user-id="1" class="has-bottom-tabs">' in html, (
+            f"{path} must render a well-formed <body data-user-id=\"1\" class=\"has-bottom-tabs\"> tag"
         )
 
 

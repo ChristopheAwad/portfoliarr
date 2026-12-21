@@ -140,7 +140,9 @@ def test_history_refetches_after_ttl_expires(fake_yf, monkeypatch):
     market_data.get_history("AAPL", "3M")
     assert len(fake_yf.calls) == 1
 
-    clock["now"] += 2                          # 601s after the fetch: stale
+    # Past the soft TTL the entry is served stale (SWR) until the hard TTL;
+    # past the hard TTL the next call refetches synchronously.
+    clock["now"] += market_data._HISTORY_HARD_TTL["3M"] - 599 + 1
     market_data.get_history("AAPL", "3M")
     assert len(fake_yf.calls) == 2
 
@@ -164,7 +166,8 @@ def test_intraday_history_uses_the_short_ttl(fake_yf, monkeypatch):
     market_data.get_history("AAPL", "1D")
     assert len(fake_yf.calls) == 1
 
-    clock["now"] += 61                         # 121s: stale under 120s TTL
+    # 121s is soft-expired (SWR stale window); past the hard TTL it refetches.
+    clock["now"] += market_data._HISTORY_HARD_TTL["1D"] - 60 + 1
     market_data.get_history("AAPL", "1D")
     assert len(fake_yf.calls) == 2
 
@@ -186,7 +189,9 @@ def test_multiday_history_uses_the_short_live_ttl(fake_yf, monkeypatch, period):
     market_data.get_history("AAPL", period)
     assert len(fake_yf.calls) == 1
 
-    clock["now"] += 1                          # exactly 120s: stale
+    # Exactly 120s is soft-expired (SWR stale window); past the per-period
+    # hard TTL the next call refetches synchronously.
+    clock["now"] += market_data._HISTORY_HARD_TTL[period] - 119 + 1
     market_data.get_history("AAPL", period)
     assert len(fake_yf.calls) == 2
 

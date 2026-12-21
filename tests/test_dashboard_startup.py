@@ -37,15 +37,27 @@ globalThis.refreshWatchlist = () => requests.push('watchlist');
 globalThis.refreshVolumeLeaders = () => requests.push('volume');
 // Leave the scoped requests pending. Background sections must start without
 // depending on a successful summary or chart response.
+const summaryResolvers = [], chartResolvers = [], timers = [];
+globalThis.setTimeout = (fn, delay) => { const t = {fn, delay}; timers.push(t); return t; };
+globalThis.clearTimeout = t => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); };
+function fireTimers() { timers.splice(0).forEach(t => t.fn()); }
+function resolveVisible() {
+    summaryResolvers.splice(0).forEach(r => r());
+    chartResolvers.splice(0).forEach(r => r());
+}
 globalThis.refreshPortfolioSummary = () => {
     if (!selected) return;
     requests.push('summary:' + selected);
-    return new Promise(() => {});
+    return new Promise(resolve => summaryResolvers.push(resolve));
 };
 globalThis.refreshPortfolioChart = () => {
     requests.push('chart:' + selected);
-    return new Promise(() => {});
+    return new Promise(resolve => chartResolvers.push(resolve));
 };
+globalThis.cancelSummaryStaleFollowup = () => {};
+globalThis.cancelChartStaleFollowup = () => {};
+globalThis.setSummaryStaleVisual = () => {};
+globalThis.chartCardEl = () => null;
 globalThis.portfolioMasked = () => masked;
 globalThis.applyPortfolioPrivacy = () => actions.push('mask');
 globalThis.setupAutoRefresh = callback => { refresh = callback; };
@@ -94,6 +106,13 @@ def test_portfolio_requests_precede_hidden_markets_and_volume(masked):
         selected = 7;
         resolveReady(7);
         await flush();
+        // Hidden market tabs + Volume Leaders are DEFERRED until both
+        // visible portfolio requests settle (or the 1500 ms cap fires).
+        assert.deepEqual(requests, [
+            'market:north-america', 'watchlist', 'summary:7', 'chart:7'
+        ]);
+        resolveVisible();
+        await flush();
         assert.deepEqual(requests, [
             'market:north-america', 'watchlist', 'summary:7', 'chart:7',
             'market:europe', 'market:asia-pacific', 'market:crypto',
@@ -102,6 +121,24 @@ def test_portfolio_requests_precede_hidden_markets_and_volume(masked):
         assert.equal(requests.filter(r => r === 'summary:7').length, 1);
         assert.equal(requests.filter(r => r === 'chart:7').length, 1);
     """, masked=masked)
+
+
+def test_hidden_preloads_fire_at_1500ms_cap_when_visible_requests_hang():
+    run_boot(r"""
+        selected = 7;
+        resolveReady(7);
+        await flush();
+        assert.deepEqual(requests, [
+            'market:north-america', 'watchlist', 'summary:7', 'chart:7'
+        ]);
+        assert(timers.some(t => t.delay === 1500), '1500 ms cap timer armed');
+        fireTimers();
+        await flush();
+        assert.deepEqual(requests.slice(-6), [
+            'market:europe', 'market:asia-pacific', 'market:crypto',
+            'market:commodities', 'market:currencies', 'volume'
+        ]);
+    """)
 
 
 def test_empty_or_failed_portfolio_list_does_not_block_unscoped_sections():

@@ -1094,14 +1094,69 @@ const comparePicker = setupComparePicker({
     },
 });
 
+// Honest stale-serve follow-up for the stock chart (mirrors main.js):
+// the shared factory reports X-Portfoliarr-Stale replies via
+// onStaleResponse. Show the muted stale state on the chart container
+// and arm exactly ONE guarded follow-up refresh (1500 ms, guarded by
+// the current symbol/period, cancelled on timeframe switch, hidden
+// tab, or a fresh response) with isStaleFollowup so it never loops.
+let stockVisiblePeriod = activePeriod;
+let stockChartStaleTimer = null;
+function stockChartCardEl() {
+    try {
+        const canvasEl = document.getElementById("stockChart");
+        return canvasEl?.closest?.(".chart-box")
+            || canvasEl?.closest?.(".chart-card")
+            || canvasEl?.parentElement || null;
+    } catch { return null; }
+}
+function cancelStockChartStaleFollowup() {
+    if (stockChartStaleTimer !== null) clearTimeout(stockChartStaleTimer);
+    stockChartStaleTimer = null;
+}
+function handleStockChartStaleResponse({ stale, period, isStaleFollowup = false }) {
+    const card = stockChartCardEl();
+    if (!stale) {
+        card?.classList?.remove("portfolio-stale");
+        cancelStockChartStaleFollowup();
+        return;
+    }
+    card?.classList?.add("portfolio-stale");
+    if (isStaleFollowup) return;
+    cancelStockChartStaleFollowup();
+    const followupSymbol = symbol;
+    const followupPeriod = period;
+    stockChartStaleTimer = setTimeout(() => {
+        stockChartStaleTimer = null;
+        if (followupSymbol !== symbol) return;
+        if (typeof document !== "undefined" && document.hidden) return;
+        if (followupPeriod !== stockVisiblePeriod) return;
+        if (stockChartHandle) {
+            stockChartHandle.refresh(followupPeriod, { isStaleFollowup: true });
+        }
+    }, 1500);
+}
+const stockChartButtonsEl = document.querySelector(".chart-timeframe-selectors");
+stockChartButtonsEl?.addEventListener("click", (event) => {
+    const btn = event.target?.closest?.(".time-btn");
+    if (!btn) return;
+    stockVisiblePeriod = btn.textContent?.trim() || stockVisiblePeriod;
+    cancelStockChartStaleFollowup();
+    stockChartCardEl()?.classList?.remove("portfolio-stale");
+});
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) cancelStockChartStaleFollowup();
+});
+
 const stockChartHandle = setupTimeframeChart({
     canvas: document.getElementById("stockChart"),
-    buttonBar: document.querySelector(".chart-timeframe-selectors"),
+    buttonBar: stockChartButtonsEl,
     datasetLabel: symbol,
     endpoint: `/api/stock/${encodeURIComponent(symbol)}/history`,
     getBenchmarks: () => (comparePicker ? comparePicker.getSymbols() : []),
     comparisonReadout: document.getElementById("stock-comparison-readout"),
     defaultPeriod: "5D", // must match the `active` button in stock.html
+    onStaleResponse: handleStockChartStaleResponse,
     onPaintComplete({ hasData }) {
         if (hasData) perfMark("stock:chart");
     },

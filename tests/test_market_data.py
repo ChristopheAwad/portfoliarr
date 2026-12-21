@@ -128,11 +128,13 @@ def test_quote_within_ttl_is_served_from_cache(fake_yf):
 
 
 def test_quote_after_ttl_expires_refetches(fake_yf):
-    """Backdate the cache entry past TTL_SECONDS, and the next call must
-    pay the network cost again. No clock-mocking needed: we simply age the
-    stored timestamp."""
+    """Backdate the cache entry past the HARD TTL, and the next call must
+    pay the network cost again synchronously. (Between soft and hard TTL
+    the entry is served stale under SWR instead — see
+    test_swr_and_metadata.py.) No clock-mocking needed: age the timestamp."""
     market_data.get_quote("AAPL")
-    market_data._cache["AAPL"]["fetched_at"] -= market_data.TTL_SECONDS + 1
+    market_data._cache["AAPL"]["fetched_at"] -= (
+        market_data.QUOTE_HARD_TTL_SECONDS + 1)
     market_data.get_quote("AAPL")
     assert fake_yf.calls == ["AAPL", "AAPL"]
 

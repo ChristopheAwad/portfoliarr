@@ -552,6 +552,8 @@ function setPortfolioUnavailable(tooltipText = "") {
     // "—" over the **** masks either — same reasoning as the guard in
     // refreshPortfolioSummary. While masked, keep the masks.
     if (portfolioMasked()) return;
+    summaryHeaderEl()?.classList?.remove("portfolio-stale");
+    summaryHeaderEl()?.removeAttribute?.("aria-busy");
     portfolioValueEl.textContent = "—";
     portfolioValueEl.title = tooltipText;
     for (const el of [portfolioDayChangeEl, portfolioTotalReturnEl]) {
@@ -573,6 +575,119 @@ function setPortfolioUnavailable(tooltipText = "") {
 function portfolioMasked() {
     return !!(hidePortfolioToggle &&
               hidePortfolioToggle.dataset.hidden === "true");
+}
+
+// ---------------------------------------------------------------------------
+// SUMMARY SNAPSHOTS + STALE STATE — zero-placeholder first paint.
+// A complete live summary is saved to localStorage (common.js keys) so the
+// NEXT visit paints header totals instantly, muted with .portfolio-stale +
+// aria-busy, before the live summary replaces them. Snapshots paint header
+// numbers ONLY: no perf marks, no donut, no 1D previous-close update.
+// ---------------------------------------------------------------------------
+// (Named locally — common.js already owns SUMMARY_SNAPSHOT_PREFIX in the
+// shared script scope; a second const of the same name would not parse.)
+const DASHBOARD_SUMMARY_SNAPSHOT_PREFIX = "portfoliarr_summary_v1:";
+let snapshotPaintedEpoch = null;
+let summaryStaleTimer = null;
+let summaryStaleTimerEpoch = null;
+
+function summaryHeaderEl() {
+    try {
+        const card = portfolioValueEl?.closest?.(".stock-header-card");
+        if (card) return card;
+    } catch { /* fall through */ }
+    return portfolioValueEl?.parentElement || portfolioValueEl || null;
+}
+function setSummaryStaleVisual(on) {
+    const header = summaryHeaderEl();
+    if (!header || !header.classList) return;
+    header.classList.toggle("portfolio-stale", !!on);
+    if (!on && typeof header.removeAttribute === "function") {
+        header.removeAttribute("aria-busy");
+    }
+}
+function cancelSummaryStaleFollowup() {
+    if (summaryStaleTimer !== null) clearTimeout(summaryStaleTimer);
+    summaryStaleTimer = null;
+    summaryStaleTimerEpoch = null;
+}
+function scheduleSummaryStaleFollowup(epoch) {
+    cancelSummaryStaleFollowup();
+    summaryStaleTimerEpoch = epoch;
+    summaryStaleTimer = setTimeout(() => {
+        summaryStaleTimer = null;
+        summaryStaleTimerEpoch = null;
+        if (epoch !== portfolioEpoch()) return;
+        if (typeof document !== "undefined" && document.hidden) return;
+        refreshPortfolioSummary({ isStaleFollowup: true });
+    }, 1500);
+}
+function hasCompleteSnapshotHeader(data) {
+    if (!data || typeof data !== "object") return false;
+    for (const field of ["total_value", "day_gain", "total_gain", "cost_basis"]) {
+        if (!Number.isFinite(data[field])) return false;
+    }
+    for (const field of ["day_gain_pct", "total_gain_pct"]) {
+        if (data[field] !== null && data[field] !== undefined
+            && !Number.isFinite(data[field])) return false;
+    }
+    if (data.currency != null
+        && (typeof data.currency !== "string" || data.currency.length === 0)) return false;
+    return true;
+}
+function isCompleteLiveSummary(data) {
+    if (!data || !Array.isArray(data.unpriced) || data.unpriced.length !== 0) return false;
+    if (data.valuation_status && data.valuation_status !== "complete") return false;
+    return hasCompleteSnapshotHeader(data);
+}
+function saveSummarySnapshot(data) {
+    if (portfolioMasked()) return;
+    const userId = (typeof getCurrentUserId === "function") ? getCurrentUserId() : null;
+    const portfolioId = currentPortfolioId();
+    if (!userId || !portfolioId || !isCompleteLiveSummary(data)) return;
+    try {
+        localStorage.setItem(`${DASHBOARD_SUMMARY_SNAPSHOT_PREFIX}${userId}:${portfolioId}`, JSON.stringify({
+            total_value: data.total_value,
+            day_gain: data.day_gain,
+            day_gain_pct: data.day_gain_pct ?? null,
+            total_gain: data.total_gain,
+            total_gain_pct: data.total_gain_pct ?? null,
+            cost_basis: data.cost_basis,
+            currency: data.currency || "CAD",
+        }));
+    } catch { /* storage full/unavailable — snapshot is best-effort */ }
+}
+function paintSummarySnapshotOnce() {
+    // Privacy first: never even READ localStorage while masked.
+    if (portfolioMasked()) return false;
+    const epoch = portfolioEpoch();
+    if (snapshotPaintedEpoch === epoch) return false;
+    const userId = (typeof getCurrentUserId === "function") ? getCurrentUserId() : null;
+    const portfolioId = currentPortfolioId();
+    if (!userId || !portfolioId) return false;
+    let snapshot = null;
+    try {
+        const raw = localStorage.getItem(`${DASHBOARD_SUMMARY_SNAPSHOT_PREFIX}${userId}:${portfolioId}`);
+        if (!raw) return false;
+        snapshot = JSON.parse(raw);
+    } catch { return false; }
+    if (!hasCompleteSnapshotHeader(snapshot)) return false;
+    const currency = snapshot.currency || "CAD";
+    portfolioValueEl.textContent =
+        `${formatNumber(snapshot.total_value)} ${currency}`;
+    paintChange(portfolioDayChangeEl, snapshot.day_gain,
+                snapshot.day_gain_pct ?? null, "Today", false);
+    paintChange(portfolioTotalReturnEl, snapshot.total_gain,
+                snapshot.total_gain_pct ?? null, "Total", false);
+    portfolioCostBasisEl.textContent =
+        `${formatNumber(snapshot.cost_basis)} ${currency}`;
+    const header = summaryHeaderEl();
+    if (header) {
+        header.classList?.add("portfolio-stale");
+        header.setAttribute?.("aria-busy", "true");
+    }
+    snapshotPaintedEpoch = epoch;
+    return true;
 }
 
 // Snapshot of the three header spans as they were last painted with REAL
@@ -726,8 +841,16 @@ let summaryInflight = null;
 let summaryFlightEpoch = null;
 
 async function refreshPortfolioSummary() {
+    // Options ride on arguments[0] to keep the historical zero-arg signature
+    // some harnesses slice by: {isStaleFollowup, fromPoll}.
+    const { isStaleFollowup = false, fromPoll = false } = arguments[0] || {};
     if (!currentPortfolioId()) return;
     const epoch = portfolioEpoch();
+    // Zero-placeholder first paint: header-only snapshot, once per epoch,
+    // never on the 60s auto-refresh poll.
+    if (!fromPoll && typeof paintSummarySnapshotOnce === "function") {
+        paintSummarySnapshotOnce();
+    }
     // Join the in-flight cycle instead of starting a duplicate request.
     if (summaryInflight && summaryFlightEpoch === epoch) return summaryInflight;
     summaryFlightEpoch = epoch;
@@ -736,8 +859,27 @@ async function refreshPortfolioSummary() {
             const response = await fetch(`/api/portfolio/summary${portfolioQuery()}`);
             // fetch does NOT throw on 4xx/5xx — only on network failure.
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const staleServed = typeof response.headers?.get === "function"
+                && response.headers.get("X-Portfoliarr-Stale") === "1";
             const data = await response.json();
             if (epoch !== portfolioEpoch()) return;
+            if (staleServed) {
+                if (typeof summaryHeaderEl === "function") {
+                    summaryHeaderEl()?.classList?.add("portfolio-stale");
+                }
+                if (!isStaleFollowup && typeof scheduleSummaryStaleFollowup === "function") {
+                    scheduleSummaryStaleFollowup(epoch);
+                }
+            } else {
+                // Fresh data arrived: disarm any pending stale follow-up so
+                // it cannot fire an extra fetch after the fresh paint.
+                if (typeof cancelSummaryStaleFollowup === "function") {
+                    cancelSummaryStaleFollowup();
+                }
+                if (typeof setSummaryStaleVisual === "function") {
+                    setSummaryStaleVisual(false);
+                }
+            }
 
             // If this cycle could not price part of the ledger, the derived
             // previous close is stale or complete-looking. Clear it before
@@ -851,6 +993,7 @@ async function refreshPortfolioSummary() {
                         : null
                 );
             }
+            if (typeof saveSummarySnapshot === "function") saveSummarySnapshot(data);
             perfMark("dashboard:summary");
             window.telemetrySection?.("dashboard_summary", "ready");
         } catch (err) {
@@ -959,6 +1102,7 @@ const ALL_PERIODS = ["1D", "5D", "1M", "3M", "6M", "YTD", "1Y", "5Y", "MAX"];
 let chartPreloadsStarted = false;
 
 function portfolioChartPainted({ period, hasData }) {
+    visibleChartPeriod = period;
     if (hasData) perfMark("dashboard:chart");
     window.telemetrySection?.("dashboard_chart", hasData ? "ready" : "empty");
     if (chartPreloadsStarted) return;
@@ -986,6 +1130,7 @@ const portfolioChartHandle = setupTimeframeChart({
     // page passes neither, so its chart never shows them.
     chartStatus: document.getElementById("portfolio-chart-status"),
     chartRetry: document.getElementById("portfolio-chart-retry"),
+    onStaleResponse: handleChartStaleResponse,
     onPaintComplete: portfolioChartPainted,
     onVisibleFailure: () => window.telemetrySection?.("dashboard_chart", "failed"),
     // The chart plots the CAD total in every mode — label it so the
@@ -1004,6 +1149,53 @@ function refreshPortfolioChart(period = DEFAULT_CHART_PERIOD, opts) {
     // for preloads that should warm the cache without repainting.
     if (portfolioChartHandle) return portfolioChartHandle.refresh(period, opts);
 }
+
+// Honest stale-serve follow-up for the chart (Phase 3): the shared factory
+// reports X-Portfoliarr-Stale replies via onStaleResponse. Show the muted
+// stale state on the chart card and arm exactly ONE follow-up refresh,
+// guarded by portfolio epoch + visible timeframe, cancelled on switches.
+let visibleChartPeriod = DEFAULT_CHART_PERIOD;
+let chartStaleTimer = null;
+function chartCardEl() {
+    try { return portfolioCanvas?.closest?.(".chart-card") || null; } catch { return null; }
+}
+function cancelChartStaleFollowup() {
+    if (chartStaleTimer !== null) clearTimeout(chartStaleTimer);
+    chartStaleTimer = null;
+}
+function handleChartStaleResponse({ stale, period, isStaleFollowup = false }) {
+    const card = chartCardEl();
+    if (!stale) {
+        card?.classList?.remove("portfolio-stale");
+        cancelChartStaleFollowup();
+        return;
+    }
+    card?.classList?.add("portfolio-stale");
+    if (isStaleFollowup) return;
+    cancelChartStaleFollowup();
+    const epoch = portfolioEpoch();
+    const followupPeriod = period;
+    chartStaleTimer = setTimeout(() => {
+        chartStaleTimer = null;
+        if (epoch !== portfolioEpoch()) return;
+        if (typeof document !== "undefined" && document.hidden) return;
+        if (followupPeriod !== visibleChartPeriod) return;
+        refreshPortfolioChart(followupPeriod, { isStaleFollowup: true });
+    }, 1500);
+}
+chartButtonsEl?.addEventListener("click", (event) => {
+    const btn = event.target?.closest?.(".time-btn");
+    if (!btn) return;
+    visibleChartPeriod = btn.textContent?.trim() || visibleChartPeriod;
+    cancelChartStaleFollowup();
+    chartCardEl()?.classList?.remove("portfolio-stale");
+});
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+        cancelSummaryStaleFollowup();
+        cancelChartStaleFollowup();
+    }
+});
 
 // When the theme toggles, repaint the chart so grid/line colors pick up
 // the new CSS variable values (the crosshair and gradient already read
@@ -1976,11 +2168,22 @@ setupMarketTabs();
 refreshMarketOverview(activeMarketCategory);
 refreshWatchlist();
 portfolioReady.then(() => {
-    refreshPortfolioSummary();
+    const summaryPromise = refreshPortfolioSummary();
+    let chartPromise = Promise.resolve();
     if (!portfolioChartHandle) window.telemetrySection?.("dashboard_chart", "failed");
-    else if (currentPortfolioId()) refreshPortfolioChart();
-    preloadMarketOverview();
-    refreshVolumeLeaders();
+    else if (currentPortfolioId()) chartPromise = refreshPortfolioChart();
+    // Deferred preloads: hidden market tabs + Volume Leaders wait until
+    // BOTH visible portfolio requests settle, capped at 1500 ms so a slow
+    // summary/chart can never starve them forever. The active market tab
+    // and watchlist above already started immediately.
+    const cap = new Promise((resolve) => setTimeout(resolve, 1500));
+    Promise.race([
+        Promise.allSettled([summaryPromise, chartPromise]),
+        cap,
+    ]).then(() => {
+        preloadMarketOverview();
+        refreshVolumeLeaders();
+    });
 });
 // If the persisted privacy state is masked, paint the **** now — the
 // refresh above is guarded and will NOT paint over the mask, so without
@@ -2000,7 +2203,7 @@ setupAutoRefresh(() => {
     refreshMarketOverview(activeMarketCategory, { force: true });
     refreshWatchlist();
     refreshVolumeLeaders();
-    refreshPortfolioSummary();
+    refreshPortfolioSummary({ fromPoll: true });
     // Refresh the active allocation dimension (skip the ticker view —
     // the summary poll already handles it above). The allocation
     // endpoint reuses the quote cache, so this is nearly free.
@@ -2011,6 +2214,10 @@ setupAutoRefresh(() => {
 });
 
 document.addEventListener("portfoliochange", () => {
+    cancelSummaryStaleFollowup();
+    cancelChartStaleFollowup();
+    setSummaryStaleVisual(false);
+    chartCardEl()?.classList?.remove("portfolio-stale");
     const hasPortfolio = !!currentPortfolioId();
     // A masked header keeps a snapshot for instant unmask. It belongs to the
     // old portfolio and must never be restored under the new name.

@@ -1292,6 +1292,17 @@ a.logo { text-decoration: none; color: var(--text-primary); }
     touch-action: pan-y;
 }
 
+/* Muted stale state — snapshot first-paint and soft-expired (SWR) serves.
+   Quiet secondary ink + a slight fade, matching the allocation donut's
+   stale note; theme-aware through the same CSS variables in both modes. */
+.portfolio-stale {
+    opacity: 0.72;
+}
+.portfolio-stale .current-price,
+.portfolio-stale .cost-basis-caption {
+    color: var(--text-secondary);
+}
+
 /* The cost-basis caption under the hero's big number — the brief's
    summary strip, fourth fact. Quiet by design: it's the reference the
    gains are measured against, not a headline. The value span inside

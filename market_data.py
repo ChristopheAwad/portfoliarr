@@ -8,12 +8,16 @@ search.
 This module knows nothing about Flask or HTTP — routes decide that.
 """
 
+import contextvars
+import logging
 import math
+import os
 import re
 import threading
 import time
 import unicodedata
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from numbers import Real
 
 import yfinance as yf
@@ -21,7 +25,10 @@ import yfinance as yf
 # Pure, thread-safe metrics sink (no Flask, no logging): every cache
 # boundary and upstream Yahoo call records its duration here, tagged with
 # the cache outcome. The route layer reads and logs it.
+import db
 import perf
+
+logger = logging.getLogger(__name__)
 
 # date/timedelta build the lookup window for get_fx_rate_on: it fetches a
 # small calendar range of daily bars around the transaction's date and
@@ -30,6 +37,68 @@ from datetime import date, timedelta
 
 # How long a cached quote stays trustworthy, in seconds.
 TTL_SECONDS = 120
+# SWR hard TTL for quotes: past soft TTL we may serve stale until this age.
+QUOTE_HARD_TTL_SECONDS = 30 * 60  # 1800
+# SQLite persistence TTL for slow-changing metadata (names/profiles/fund mixes).
+METADATA_DISK_TTL_SECONDS = 7 * 24 * 3600
+
+# ── Stale-While-Revalidate plumbing (#134) ─────────────────────────────
+# Request-scoped scope dict set by app.py via stale_serving_scope(); shared
+# by reference across submit_in_context() pool workers so a worker can mark
+# scope["served_stale"] = True for the caller.
+_stale_scope = contextvars.ContextVar(
+    "portfoliarr_stale_scope", default=None)
+
+# Bounded background-refresh pool: at most 2 concurrent Yahoo refreshes.
+_swr_executor = ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="swr-refresh")
+
+# Monotonic epoch guarding background writes: incremented whenever caches
+# are cleared, so a refresh that started before a clear can never
+# repopulate the cleared cache. Guarded by _market_lock (see below).
+_cache_epoch = 0
+
+
+@contextmanager
+def stale_serving_scope(allow_stale=True):
+    """Set the request-scoped stale-serving scope; yields the scope dict."""
+    scope = {"allow_stale": bool(allow_stale), "served_stale": False}
+    token = _stale_scope.set(scope)
+    try:
+        yield scope
+    finally:
+        _stale_scope.reset(token)
+
+
+def submit_in_context(pool, fn, *args, **kwargs):
+    """Submit `fn` to `pool` with the caller's contextvars copied in.
+
+    The copied context shares the same scope dict object, so mutations
+    (e.g. served_stale) made by the worker are visible to the caller.
+    """
+    ctx = contextvars.copy_context()
+    return pool.submit(ctx.run, fn, *args, **kwargs)
+
+
+def _disk_get(kind, symbol):
+    """Best-effort SQLite metadata read (never raises)."""
+    try:
+        return db.get_market_metadata(
+            kind, symbol, METADATA_DISK_TTL_SECONDS)
+    except Exception:
+        logger.debug("market_metadata disk get failed kind=%s symbol=%s",
+                     kind, symbol, exc_info=True)
+        return None
+
+
+def _disk_set(kind, symbol, value):
+    """Best-effort SQLite metadata write (never raises)."""
+    try:
+        return db.set_market_metadata(kind, symbol, value)
+    except Exception:
+        logger.debug("market_metadata disk set failed kind=%s symbol=%s",
+                     kind, symbol, exc_info=True)
+        return False
 
 # Module-level cache: {symbol: {"data": <quote dict>, "fetched_at": <epoch seconds>}}
 # Lives as long as the Flask process does; starts empty on every restart.
@@ -84,6 +153,20 @@ _HISTORY_TTL_LIVE = 120       # seconds: series including today's live bar
 # the next chart click retries rather than serving a blank line for the full
 # normal TTL. A non-empty result keeps the normal TTL above.
 _HISTORY_TTL_EMPTY_S = 15
+# SWR hard TTLs per period: stale may be served past the soft TTL until
+# this age. Every hard TTL exceeds its period's soft TTL (live 120s /
+# settled 600s). Empty histories never use these (hard == soft == empty TTL).
+_HISTORY_HARD_TTL = {
+    "1D": 1800,
+    "5D": 3600,
+    "1M": 7200,
+    "3M": 7200,
+    "6M": 10800,
+    "YTD": 10800,
+    "1Y": 21600,
+    "5Y": 21600,
+    "MAX": 21600,
+}
 _history_cache = {}
 
 # In-flight coordination: {(symbol, period_key): Future}. Same rule as
@@ -101,7 +184,9 @@ def clear_history_cache():
     Production never needs this (entries expire by TTL); tests do, or a
     chart test would inherit an entry a previous test cached and call
     counts would depend on execution order."""
+    global _cache_epoch
     with _market_lock:
+        _cache_epoch += 1
         _history_cache.clear()
         # In-flight entries should be empty between tests already; clearing
         # keeps a stray future from leaking across tests if one remains.
@@ -190,7 +275,9 @@ def clear_fund_cache():
 
 def clear_market_caches():
     """Clear every process-memory market cache for deterministic tests."""
+    global _cache_epoch
     with _market_lock:
+        _cache_epoch += 1
         _cache.clear()
         _name_cache.clear()
         _history_cache.clear()
@@ -327,6 +414,182 @@ PERIOD_MAP = {
 }
 
 
+def _fetch_quote_data(symbol):
+    """One Yahoo fast_info fetch -> quote dict. Raises on bad data."""
+    fi = yf.Ticker(symbol).fast_info
+    price = _positive_finite_number(fi["lastPrice"])
+    previous_close = _positive_finite_number(fi["previousClose"])
+    if price is None or previous_close is None:
+        raise ValueError(f"incomplete quote data for {symbol}")
+    data = {
+        "symbol": symbol,
+        "price": price,
+        "previous_close": previous_close,
+        "currency": fi["currency"],
+    }
+    data["change"] = price - previous_close
+    data["change_pct"] = data["change"] / previous_close * 100
+    return data
+
+
+def _bg_refresh_quote(symbol, future, epoch):
+    """Background SWR refresh for one quote. Never raises to the pool."""
+    try:
+        data = _fetch_quote_data(symbol)
+    except Exception as exc:
+        logger.debug("swr quote refresh failed symbol=%s", symbol,
+                     exc_info=True)
+        try:
+            future.set_exception(exc)
+        except Exception:
+            pass
+        with _market_lock:
+            if _inflight_quotes.get(symbol) is future:
+                del _inflight_quotes[symbol]
+        return
+    with _market_lock:
+        if epoch == _cache_epoch:
+            _cache[symbol] = {"data": data, "fetched_at": time.time()}
+    try:
+        future.set_result(data)
+    except Exception:
+        pass
+    finally:
+        with _market_lock:
+            if _inflight_quotes.get(symbol) is future:
+                del _inflight_quotes[symbol]
+
+
+def _bg_refresh_history(cache_key, period_key, timeframe, future, epoch):
+    """Background SWR refresh for one history series. Never raises."""
+    try:
+        result = _fetch_history_data(cache_key[0], period_key, timeframe)
+    except Exception as exc:
+        logger.debug("swr history refresh failed key=%s", cache_key,
+                     exc_info=True)
+        try:
+            future.set_exception(exc)
+        except Exception:
+            pass
+        with _market_lock:
+            if _inflight_history.get(cache_key) is future:
+                del _inflight_history[cache_key]
+        return
+    with _market_lock:
+        # Epoch guard + never overwrite a good entry with an empty result.
+        if epoch == _cache_epoch and result:
+            _history_cache[cache_key] = {
+                "data": result, "fetched_at": time.time()}
+    try:
+        future.set_result(result)
+    except Exception:
+        pass
+    finally:
+        with _market_lock:
+            if _inflight_history.get(cache_key) is future:
+                del _inflight_history[cache_key]
+
+
+def _submit_bg(pool_fn, symbol_or_key):
+    """Submit a bg refresh; on submit failure drop its in-flight slot."""
+    try:
+        pool_fn()
+    except Exception:
+        logger.debug("swr submit failed key=%s", symbol_or_key,
+                     exc_info=True)
+        with _market_lock:
+            if isinstance(symbol_or_key, tuple):
+                _inflight_history.pop(symbol_or_key, None)
+            else:
+                _inflight_quotes.pop(symbol_or_key, None)
+
+
+# ── Cache warmer (#134) ────────────────────────────────────────────────
+_warmer_lock = threading.Lock()
+_warmer_thread = None
+_warmer_stop = None
+
+
+def _warmer_loop(get_warm_targets, stop_event):
+    while not stop_event.is_set():
+        try:
+            targets = get_warm_targets() or {}
+        except Exception:
+            logger.debug("cache warmer targets failed", exc_info=True)
+            targets = {}
+        if isinstance(targets, dict):
+            quote_symbols = list(targets.get("quote_symbols") or [])[:40]
+            history_symbols = list(targets.get("history_symbols") or [])[:20]
+        elif isinstance(targets, (list, tuple, set)):
+            # Tolerate a bare symbol list (app.py's collector shape).
+            quote_symbols = list(targets)[:40]
+            history_symbols = list(targets)[:20]
+        else:
+            quote_symbols = []
+            history_symbols = []
+        for symbol in quote_symbols:
+            if stop_event.is_set():
+                break
+            try:
+                with stale_serving_scope(allow_stale=False):
+                    get_quote(symbol)
+            except Exception:
+                logger.debug("cache warmer quote failed symbol=%s",
+                             symbol, exc_info=True)
+        for symbol in history_symbols:
+            if stop_event.is_set():
+                break
+            try:
+                with stale_serving_scope(allow_stale=False):
+                    get_history(symbol, "5D")
+            except Exception:
+                logger.debug("cache warmer history failed symbol=%s",
+                             symbol, exc_info=True)
+        try:
+            interval = max(
+                30, int(os.environ.get(
+                    "PORTFOLIARR_CACHE_WARMER_INTERVAL", "90")))
+        except Exception:
+            interval = 90
+        if stop_event.wait(interval):
+            break
+
+
+def start_cache_warmer(get_warm_targets):
+    """Start the single guarded warmer daemon thread, opt-in only.
+
+    Returns the thread, or None when disabled / already running.
+    """
+    global _warmer_thread, _warmer_stop
+    if os.environ.get("PORTFOLIARR_CACHE_WARMER") != "1":
+        return None
+    with _warmer_lock:
+        if _warmer_thread is not None and _warmer_thread.is_alive():
+            return _warmer_thread
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=_warmer_loop, args=(get_warm_targets, stop_event),
+            daemon=True, name="cache-warmer")
+        _warmer_stop = stop_event
+        _warmer_thread = thread
+        thread.start()
+        return thread
+
+
+def stop_cache_warmer():
+    """Signal the warmer to stop and join it briefly (test teardown)."""
+    global _warmer_thread, _warmer_stop
+    with _warmer_lock:
+        thread = _warmer_thread
+        stop_event = _warmer_stop
+        _warmer_thread = None
+        _warmer_stop = None
+    if stop_event is not None:
+        stop_event.set()
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=5)
+
+
 def get_quote(symbol):
     """Return a quote dict for `symbol`, serving from cache when fresh.
 
@@ -342,6 +605,9 @@ def get_quote(symbol):
     #    If not, either join an in-flight fetch for this symbol or start one.
     started = time.perf_counter()
     now = time.time()
+    scope = _stale_scope.get()
+    stale_trigger = None
+    stale_epoch = None
     with _market_lock:
         entry = _cache.get(symbol)
         if entry and (now - entry["fetched_at"]) < TTL_SECONDS:
@@ -349,13 +615,47 @@ def get_quote(symbol):
                         (time.perf_counter() - started) * 1000, cache="hit")
             return dict(entry["data"])  # callers cannot mutate the cache
 
-        in_flight = _inflight_quotes.get(symbol)
-        if in_flight is not None:
-            waiter = in_flight
+        # SWR: soft-expired but within hard TTL may be served stale.
+        if entry and entry.get("data") is not None:
+            age = now - entry["fetched_at"]
+            if TTL_SECONDS <= age < QUOTE_HARD_TTL_SECONDS and not (
+                    scope is not None and not scope.get("allow_stale")):
+                if scope is not None:
+                    scope["served_stale"] = True
+                stale_data = dict(entry["data"])
+                if symbol not in _inflight_quotes:
+                    stale_trigger = Future()
+                    _inflight_quotes[symbol] = stale_trigger
+                    stale_epoch = _cache_epoch
+                # fall through to submit + return below (outside lock)
+            else:
+                stale_data = None
+        else:
+            stale_data = None
+
+        if stale_data is None:
+            in_flight = _inflight_quotes.get(symbol)
+            if in_flight is not None:
+                waiter = in_flight
+            else:
+                waiter = None
+                future = Future()
+                _inflight_quotes[symbol] = future
         else:
             waiter = None
-            future = Future()
-            _inflight_quotes[symbol] = future
+            future = None
+
+    if stale_data is not None:
+        if stale_trigger is not None:
+            epoch = stale_epoch
+            fut = stale_trigger
+            _submit_bg(
+                lambda: submit_in_context(
+                    _swr_executor, _bg_refresh_quote, symbol, fut, epoch),
+                symbol)
+        perf.record("market.get_quote",
+                    (time.perf_counter() - started) * 1000, cache="stale")
+        return dict(stale_data)
 
     # 2. Waiter path: someone else already owns this symbol's fetch. Block
     #    on their future (outside the lock) and hand back a defensive copy
@@ -366,38 +666,10 @@ def get_quote(symbol):
                     (time.perf_counter() - started) * 1000, cache="wait")
         return data
 
-    # 3. Owner path: pay the network cost, exactly as in the scratch script.
+    # 3. Owner path: pay the network cost (see _fetch_quote_data for the
+    #    NaN/incomplete-data guard). Only SUCCESS is cached.
     try:
-        fi = yf.Ticker(symbol).fast_info
-        price = fi["lastPrice"]
-        previous_close = fi["previousClose"]
-
-        # 4. Defensive guard: turn a would-be ZeroDivisionError (or None price)
-        #    into a deliberate, named error with a useful message.
-        #    The isnan checks matter because NaN is TRUTHY in Python — `not
-        #    price` cannot see it — and a NaN that slipped through would ride
-        #    every quote-bearing payload as a bare `NaN` token, which is
-        #    INVALID JSON for browsers (their JSON.parse throws and the whole
-        #    section degrades). A NaN here means Yahoo answered nonsense, not
-        #    "price = 0" — raise, and the route layer degrades per its rules.
-        price = _positive_finite_number(price)
-        previous_close = _positive_finite_number(previous_close)
-        if price is None or previous_close is None:
-            raise ValueError(f"incomplete quote data for {symbol}")
-
-        # 5. Build the payload — raw floats only; formatting is the frontend's job
-        data = {
-            "symbol": symbol,
-            "price": price,
-            "previous_close": previous_close,
-            "currency": fi["currency"],
-        }
-        data["change"] = price - previous_close
-        data["change_pct"] = data["change"] / previous_close * 100
-
-        # 6. Remember it under the lock (only SUCCESS is cached — a failure
-        #    must stay retryable), then complete the shared future and empty
-        #    the in-flight slot so the next refresh starts fresh.
+        data = _fetch_quote_data(symbol)
         with _market_lock:
             _cache[symbol] = {"data": data, "fetched_at": time.time()}
         future.set_result(data)
@@ -457,6 +729,22 @@ def get_name(symbol):
                     (time.perf_counter() - started) * 1000, cache="wait")
         return name
 
+    # Disk check OUTSIDE _market_lock: a persisted name survives restarts.
+    disk_name = _disk_get("name", symbol)
+    if isinstance(disk_name, str) and disk_name:
+        with _market_lock:
+            _name_cache[symbol] = disk_name
+            _name_failures.pop(symbol, None)
+        try:
+            future.set_result(disk_name)
+        finally:
+            with _market_lock:
+                if _inflight_names.get(symbol) is future:
+                    del _inflight_names[symbol]
+        perf.record("market.get_name",
+                    (time.perf_counter() - started) * 1000, cache="hit")
+        return disk_name
+
     try:
         try:
             info = yf.Ticker(symbol).info
@@ -477,6 +765,7 @@ def get_name(symbol):
             _name_cache[symbol] = name
             _name_failures.pop(symbol, None)
         future.set_result(name)
+        _disk_set("name", symbol, name)  # OUTSIDE lock; best-effort
         perf.record("market.get_name",
                     (time.perf_counter() - started) * 1000, cache="miss")
         return name
@@ -1000,6 +1289,21 @@ def _get_base_profile(symbol):
                     (time.perf_counter() - started) * 1000, cache="wait")
         return profile
 
+    # Disk check OUTSIDE _market_lock before any Yahoo fetch.
+    disk_profile = _disk_get("base_profile", symbol)
+    if isinstance(disk_profile, dict):
+        with _market_lock:
+            _profile_cache[symbol] = dict(disk_profile)
+        try:
+            future.set_result(dict(disk_profile))
+        finally:
+            with _market_lock:
+                if _inflight_profiles.get(symbol) is future:
+                    del _inflight_profiles[symbol]
+        perf.record("market.get_profile",
+                    (time.perf_counter() - started) * 1000, cache="hit")
+        return dict(disk_profile)
+
     # 3. Owner path: pay the (slow) network cost once.
     try:
         info = yf.Ticker(symbol).info
@@ -1022,6 +1326,7 @@ def _get_base_profile(symbol):
         with _market_lock:
             _profile_cache[symbol] = profile
         future.set_result(profile)
+        _disk_set("base_profile", symbol, profile)  # OUTSIDE lock
         perf.record("market.get_profile",
                     (time.perf_counter() - started) * 1000, cache="miss")
         return dict(profile)
@@ -1188,6 +1493,27 @@ def _get_fund_mix(symbol):
                     (time.perf_counter() - started) * 1000, cache="wait")
         return mix
 
+    # Disk check OUTSIDE _market_lock (only non-degraded mixes persist).
+    disk_mix = _disk_get("fund_mix", symbol)
+    if isinstance(disk_mix, dict) and "asset_mix" in disk_mix \
+            and "sector_mix" in disk_mix and not disk_mix.get("degraded"):
+        mix = {
+            "asset_mix": disk_mix.get("asset_mix"),
+            "sector_mix": disk_mix.get("sector_mix"),
+            "degraded": False,
+        }
+        with _market_lock:
+            _fund_cache[symbol] = mix
+        try:
+            future.set_result(mix)
+        finally:
+            with _market_lock:
+                if _inflight_funds.get(symbol) is future:
+                    del _inflight_funds[symbol]
+        perf.record("market.get_fund_mix",
+                    (time.perf_counter() - started) * 1000, cache="hit")
+        return dict(mix)
+
     try:
         funds = yf.Ticker(symbol).funds_data
         degraded = False
@@ -1220,6 +1546,8 @@ def _get_fund_mix(symbol):
             with _market_lock:
                 _fund_cache[symbol] = mix
         future.set_result(mix)
+        if not degraded:
+            _disk_set("fund_mix", symbol, mix)  # OUTSIDE lock; success only
         perf.record("market.get_fund_mix",
                     (time.perf_counter() - started) * 1000, cache="miss")
         return dict(mix)
@@ -1302,6 +1630,45 @@ def _fold_hourly_closes(closes, fold):
     return closes.groupby(keys, sort=False).tail(1)
 
 
+def _fetch_history_data(symbol, period_key, timeframe):
+    """One Yahoo history fetch -> {label: close}. Raises on network failure."""
+    label_format = timeframe["label"]
+    ticker = yf.Ticker(symbol)
+    df = ticker.history(
+        period=timeframe["period"],
+        interval=timeframe["interval"],
+        auto_adjust=False,
+    )
+    valid = _valid_history_closes(df)
+    fold = timeframe.get("fold")
+    sparse = len(valid) == 1 or (
+        len(valid) == 0 and timeframe.get("fallback_on_empty"))
+    if fold is not None and sparse:
+        fallback_period = timeframe.get(
+            "fallback_period", timeframe["period"])
+        try:
+            fallback_df = ticker.history(
+                period=fallback_period,
+                interval=_FALLBACK_INTERVAL,
+                auto_adjust=False,
+            )
+            fallback_valid = _valid_history_closes(fallback_df)
+            if len(fallback_valid) > len(valid):
+                folded = _fold_hourly_closes(fallback_valid, fold)
+                if timeframe.get("fallback_since_year_start") \
+                        and not folded.empty:
+                    year_start = f"{date.today().year}-01-01"
+                    folded = folded[
+                        folded.index.strftime("%Y-%m-%d") >= year_start]
+                valid = folded
+        except Exception:
+            pass
+    if valid.empty:
+        return {}
+    labels = valid.index.strftime(label_format)
+    return dict(zip(labels, valid))
+
+
 def get_history(symbol, period_key):
     """Return a {label: close_price} dict for `symbol` over a timeframe.
 
@@ -1360,27 +1727,64 @@ def get_history(symbol, period_key):
     started = time.perf_counter()
     now = time.time()
     ttl = _HISTORY_TTL_LIVE if timeframe["live"] else _HISTORY_TTL_SETTLED
+    hard_ttl = _HISTORY_HARD_TTL.get(period_key, ttl * 10)
     cache_key = (symbol, period_key)
+    scope = _stale_scope.get()
+    stale_trigger = None
+    stale_epoch = None
+    stale_data = None
     with _market_lock:
         entry = _history_cache.get(cache_key)
         # An empty success expires on the short empty TTL on EVERY period:
         # a transient gap must not blank the chart for the full window.
+        # Empty entries are NEVER served stale (hard == soft for them).
         if entry and not entry["data"]:
             ttl = _HISTORY_TTL_EMPTY_S
+            hard_ttl = _HISTORY_TTL_EMPTY_S
         if entry and (now - entry["fetched_at"]) < ttl:
             perf.record("market.get_history",
                         (time.perf_counter() - started) * 1000,
                         cache="hit", period=period_key)
             return dict(entry["data"])  # cache hit: no network involved
 
-        in_flight = _inflight_history.get(cache_key)
-        waiter = None
-        future = None
-        if in_flight is not None:
-            waiter = in_flight
+        if entry and entry.get("data"):
+            age = now - entry["fetched_at"]
+            if ttl <= age < hard_ttl and not (
+                    scope is not None and not scope.get("allow_stale")):
+                if scope is not None:
+                    scope["served_stale"] = True
+                stale_data = dict(entry["data"])
+                if cache_key not in _inflight_history:
+                    stale_trigger = Future()
+                    _inflight_history[cache_key] = stale_trigger
+                    stale_epoch = _cache_epoch
+
+        if stale_data is None:
+            in_flight = _inflight_history.get(cache_key)
+            waiter = None
+            future = None
+            if in_flight is not None:
+                waiter = in_flight
+            else:
+                future = Future()
+                _inflight_history[cache_key] = future
         else:
-            future = Future()
-            _inflight_history[cache_key] = future
+            waiter = None
+            future = None
+
+    if stale_data is not None:
+        if stale_trigger is not None:
+            epoch = stale_epoch
+            fut = stale_trigger
+            _submit_bg(
+                lambda: submit_in_context(
+                    _swr_executor, _bg_refresh_history,
+                    cache_key, period_key, timeframe, fut, epoch),
+                cache_key)
+        perf.record("market.get_history",
+                    (time.perf_counter() - started) * 1000,
+                    cache="stale", period=period_key)
+        return dict(stale_data)
 
     # Waiter path: share the owner's result (or its exact failure). The
     # waiter never writes the cache and gets its own copy.
@@ -1394,79 +1798,13 @@ def get_history(symbol, period_key):
     # Owner path: pay the network cost once, then publish.
     try:
         try:
-            # auto_adjust=False: the RAW close, not Yahoo's dividend/split-
-            # adjusted one. The ledger stores raw quantities and prices, and
-            # the chart multiplies quantity by close — mixing them with
-            # adjusted closes would show fake losses on dividend payers and a
-            # scale break across splits. Raw closes are also what the planned
-            # SPLIT rows (roadmap #46) need to fold correctly.
-            ticker = yf.Ticker(symbol)
-            df = ticker.history(
-                period=timeframe["period"],
-                interval=timeframe["interval"],
-                auto_adjust=False,
-            )
+            result = _fetch_history_data(symbol, period_key, timeframe)
         except Exception:
             perf.record("market.get_history",
                         (time.perf_counter() - started) * 1000,
                         cache="miss", period=period_key)
             raise
-
-        # df is a pandas DataFrame indexed by timezone-aware timestamps
-        # (e.g. 2026-08-31 00:00:00-04:00). We want a plain {label: price}
-        # dict. Vectorized ops replace the old iterrows() loop for speed:
-        # dropna() removes NaN closes (same as the old continue), then
-        # strftime on the index builds all labels at once.
-        valid = _valid_history_closes(df)
-
-        # A single bar for a long range is Yahoo's "no series" signature
-        # for some interlisted NEO quotes: they have hourly bars but no
-        # daily/weekly/monthly aggregation (CGL-C.NE, ZGLD.NE, CASH.NE...).
-        # MAX and YTD can instead come back EMPTY because yfinance rejects
-        # the literal periods "max"/"ytd" for symbols that advertise only
-        # short valid ranges, so those periods also retry on zero bars.
-        # Retry the SAME listing with hourly bars and fold them to the
-        # requested bar size. Never borrow another exchange's listing: the
-        # NEO quote can trade at its own price. A failed retry keeps the
-        # sparse primary result instead of turning a success into a 404.
-        fold = timeframe.get("fold")
-        sparse = len(valid) == 1 or (
-            len(valid) == 0 and timeframe.get("fallback_on_empty"))
-        if fold is not None and sparse:
-            fallback_period = timeframe.get(
-                "fallback_period", timeframe["period"])
-            try:
-                fallback_df = ticker.history(
-                    period=fallback_period,
-                    interval=_FALLBACK_INTERVAL,
-                    auto_adjust=False,
-                )
-                fallback_valid = _valid_history_closes(fallback_df)
-                if len(fallback_valid) > len(valid):
-                    folded = _fold_hourly_closes(fallback_valid, fold)
-                    if timeframe.get("fallback_since_year_start") \
-                            and not folded.empty:
-                        year_start = f"{date.today().year}-01-01"
-                        folded = folded[
-                            folded.index.strftime("%Y-%m-%d") >= year_start]
-                    valid = folded
-            except Exception:
-                # Keep the sparse primary if the retry or the fold fails.
-                pass
-
-        if valid.empty:
-            # yfinance's empty frame uses a plain Index, so it has no
-            # strftime. An empty result is still a normal reply.
-            result = {}
-        else:
-            labels = valid.index.strftime(label_format)
-            result = dict(zip(labels, valid))
-
-        # Cache the SUCCESS (an exception above never reaches this line).
-        # A successful empty dict is still a success, but it is cached
-        # under the short empty TTL (see _HISTORY_TTL_EMPTY_S): a transient
-        # provider gap retries soon instead of blanking the chart for the
-        # full normal window.
+        # Cache the SUCCESS; an empty result keeps the short empty TTL.
         with _market_lock:
             _history_cache[cache_key] = {
                 "data": result,

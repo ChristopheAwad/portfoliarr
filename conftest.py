@@ -35,8 +35,33 @@ from app import app
 
 
 @pytest.fixture(autouse=True)
-def fresh_market_caches():
-    """Empty every process-memory market cache and metric around every test."""
+def fresh_market_caches(tmp_path, monkeypatch):
+    """Empty every process-memory market cache and metric around every test.
+
+    Also isolates SQLite market metadata: tests that do NOT use fresh_db
+    still get a throwaway metadata DB (tmp_path/test_market_meta.db) so
+    fake-Yahoo tests never touch the real instance/portfolio.db. This
+    autouse fixture runs BEFORE fresh_db (autouse fixtures go first), so
+    a test requesting fresh_db has its DB_PATH overridden to the fresh-db
+    path afterwards — both fixtures coexist cleanly.
+    """
+    # Only redirect when still pointing at the default repo DB; if some
+    # earlier fixture already set a temp path, leave it alone.
+    meta_path = tmp_path / "test_market_meta.db"
+    if str(db.DB_PATH).endswith("instance/portfolio.db") or \
+            str(db.DB_PATH).endswith("instance\\portfolio.db"):
+        monkeypatch.setattr(db, "DB_PATH", meta_path)
+        try:
+            # Minimal schema: only market_metadata is used on this path
+            # (full schema comes from fresh_db when a test asks for it).
+            with sqlite3.connect(meta_path) as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS market_metadata ("
+                    " kind TEXT NOT NULL, symbol TEXT NOT NULL,"
+                    " value_json TEXT NOT NULL, updated_at REAL NOT NULL,"
+                    " PRIMARY KEY (kind, symbol))")
+        except Exception:
+            pass
     market_data.clear_market_caches()
     perf.reset()
     app_module._perf_last_summary_total = 0
