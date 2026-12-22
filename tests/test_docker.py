@@ -24,7 +24,9 @@
 # doubles as a basic syntax check.
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 # Repo root = parent of tests/. Files are read fresh per test-module import;
@@ -326,6 +328,397 @@ def test_workflow_smoke_tests_exact_image_before_push():
     assert workflow.count('docker port "$container" 5000/tcp') == 2, (
         "the random host port must be rediscovered after container restart"
     )
+
+
+# ---------------------------------------------------------------------------
+# CI workflow optimizations (PR test runs, concurrency, pip cache, scoped
+# permissions, and skipping Docker rebuilds for docs/tests-only pushes)
+# ---------------------------------------------------------------------------
+
+ZERO_SHA = "0000000000000000000000000000000000000000"
+
+
+def _job_section(workflow: str, start_marker: str, end_marker: str | None = None) -> str:
+    """Return the text of one job (from its marker to the next job/EOF)."""
+    start = workflow.index(start_marker)
+    if end_marker is None:
+        return workflow[start:]
+    return workflow[start:workflow.index(end_marker, start)]
+
+
+def _detect_step_block(workflow: str) -> str:
+    """Return the raw `detect-docker-changes` step text (id: changes)."""
+    lines = workflow.splitlines()
+    id_at = next(i for i, line in enumerate(lines) if line.strip() == "id: changes")
+    # Step start: walk back to the `- name:` line of this step.
+    start = id_at
+    while not lines[start].lstrip().startswith("- name:"):
+        start -= 1
+    # Step end: next step at the same indent, or EOF.
+    step_indent = len(lines[start]) - len(lines[start].lstrip())
+    end = id_at + 1
+    while end < len(lines):
+        line = lines[end]
+        if line.strip() and (len(line) - len(line.lstrip())) == step_indent \
+                and line.lstrip().startswith("- name:"):
+            break
+        end += 1
+    return "\n".join(lines[start:end])
+
+
+def _detect_script(workflow: str | None = None) -> str:
+    """Extract and dedent the `run: |` block of the detect step."""
+    workflow = workflow if workflow is not None else _read(".github/workflows/docker.yml")
+    block_lines = _detect_step_block(workflow).splitlines()
+    run_at = next(
+        i for i, line in enumerate(block_lines)
+        if re.match(r"\s*run:\s*\|?\s*$", line)
+    )
+    run_indent = len(block_lines[run_at]) - len(block_lines[run_at].lstrip())
+    body: list[str] = []
+    for line in block_lines[run_at + 1:]:
+        if line.strip() == "":
+            body.append("")
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent <= run_indent:
+            break
+        body.append(line[run_indent + 2:])
+    return "\n".join(body).strip("\n") + "\n"
+
+
+def test_workflow_header_states_runtime_affecting_latest_contract():
+    workflow = _read(".github/workflows/docker.yml")
+    assert "latest runtime-affecting state of main" in workflow, (
+        "header must state :latest reflects the latest runtime-affecting "
+        "state of main"
+    )
+    assert "strict subset of .dockerignore" in workflow, (
+        "header must clarify the allowlist is a strict subset of .dockerignore"
+    )
+
+
+def test_workflow_triggers_on_pull_request_to_main():
+    workflow = _read(".github/workflows/docker.yml")
+    on_block = workflow[workflow.index("\non:") + 1:workflow.index("\npermissions:")]
+    assert re.search(r"(?m)^  pull_request:\s*$", on_block), (
+        "workflow must have a pull_request trigger so PRs run pytest"
+    )
+    assert re.search(r"(?m)^  push:\s*\n    branches: \[main\]\s*$", on_block), (
+        "push trigger must stay filtered to main"
+    )
+    assert "workflow_dispatch:" in on_block, "manual trigger must stay"
+
+
+def test_workflow_concurrency_cancels_prs_and_queues_main():
+    workflow = _read(".github/workflows/docker.yml")
+    assert "concurrency:" in workflow, "workflow must declare concurrency"
+    assert "group: docker-${{ github.ref }}" in workflow, (
+        "concurrency group must be per-ref docker-${{ github.ref }}"
+    )
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in workflow, (
+        "PR runs must cancel in progress; main runs must queue, not cancel"
+    )
+
+
+def test_workflow_packages_write_scoped_to_build_job_only():
+    workflow = _read(".github/workflows/docker.yml")
+    header = workflow[:workflow.index("\njobs:")]
+    assert not any(
+        line.strip().startswith("packages:")
+        for line in header.splitlines()
+    ), "workflow-level permissions must not grant packages: write"
+    assert re.search(r"(?m)^permissions:\s*\n  contents: read\s*$", header), (
+        "workflow-level permissions must be contents: read only"
+    )
+    test_job = _job_section(workflow, "  test:\n", "  build-and-push:\n")
+    assert "packages: write" not in test_job, (
+        "test job must stay read-only (no packages: write)"
+    )
+    assert "actions: read" in test_job, (
+        "test job needs actions: read to query prior docker.yml runs"
+    )
+    assert "contents: read" in test_job, (
+        "test job must keep contents: read"
+    )
+    build_job = _job_section(workflow, "  build-and-push:\n")
+    assert "packages: write" in build_job, (
+        "build-and-push job must carry packages: write"
+    )
+    assert "contents: read" in build_job, (
+        "build-and-push job must also carry contents: read"
+    )
+
+
+def test_workflow_timeouts_and_pip_cache_and_checkout_v5():
+    workflow = _read(".github/workflows/docker.yml")
+    test_job = _job_section(workflow, "  test:\n", "  build-and-push:\n")
+    build_job = _job_section(workflow, "  build-and-push:\n")
+    assert "timeout-minutes: 15" in test_job, "test job needs timeout-minutes: 15"
+    assert "timeout-minutes: 20" in build_job, (
+        "build-and-push job needs timeout-minutes: 20"
+    )
+    assert 'cache: "pip"' in test_job, 'setup-python must use cache: "pip"'
+    assert "cache-dependency-path: requirements.txt" in test_job, (
+        "pip cache must key on requirements.txt"
+    )
+    assert workflow.count("actions/checkout@v5") == 2, (
+        "both jobs must standardize on actions/checkout@v5"
+    )
+    assert "actions/checkout@v4" not in workflow, (
+        "no job may stay on actions/checkout@v4"
+    )
+    assert "actions/checkout@v5" in test_job
+    assert "actions/checkout@v5" in build_job
+
+
+def test_workflow_build_job_gated_off_for_pull_requests():
+    workflow = _read(".github/workflows/docker.yml")
+    build_job = _job_section(workflow, "  build-and-push:\n")
+    assert (
+        "if: github.event_name != 'pull_request' && "
+        "(github.event_name == 'workflow_dispatch' || "
+        "needs.test.outputs.build_docker == 'true')" in build_job
+    ), "build-and-push must be skipped for PRs and docs-only pushes"
+    assert "needs: test" in build_job
+    assert "build_docker: ${{ steps.changes.outputs.build_docker }}" in workflow, (
+        "test job must expose build_docker output from the changes step"
+    )
+    assert "id: changes" in workflow, "detect step must have id: changes"
+
+
+def test_detect_step_env_and_no_interpolation_in_run_block():
+    workflow = _read(".github/workflows/docker.yml")
+    block = _detect_step_block(workflow)
+    for var, expr in (
+        ("EVENT_NAME", "${{ github.event_name }}"),
+        ("AFTER", "${{ github.sha }}"),
+        ("REPO", "${{ github.repository }}"),
+        ("GH_TOKEN", "${{ secrets.GITHUB_TOKEN }}"),
+    ):
+        assert f"{var}: {expr}" in block, (
+            f"detect step must pass {var} via env (never inside run:)"
+        )
+    script = _detect_script(workflow)
+    assert "${{" not in script, (
+        "detect run: block must not interpolate ${{ }} (injection risk); "
+        "values must arrive via env"
+    )
+
+
+def test_detect_script_defaults_true_before_compare_and_checks_300_first():
+    workflow = _read(".github/workflows/docker.yml")
+    script = _detect_script(workflow)
+    default_at = script.index('echo "build_docker=true" >> "$GITHUB_OUTPUT"')
+    compare_at = script.index("gh api")
+    assert default_at < compare_at, (
+        "build_docker=true must be the default written before any compare call"
+    )
+    limit_at = script.index("-ge 300")
+    allowlist_at = script.index("^android/")
+    assert limit_at < allowlist_at, (
+        "the >= 300 truncation check must run before the allowlist loop"
+    )
+    for pattern in (
+        r"^android/",
+        r"^tests/",
+        r"^\.github/workflows/(build|release)-android\.yml$",
+        r"^(AGENTS|project-brief|roadmap|feature)\.md$",
+    ):
+        assert pattern in script, f"allowlist must pin {pattern}"
+
+
+def _run_detect(
+    tmp_path,
+    *,
+    event_name,
+    last_success_sha="lastgood123",
+    files=None,
+    runs_exit=0,
+    compare_exit=0,
+    raw_runs_response=None,
+    raw_compare_response=None,
+):
+    """Run the extracted detect script against a stub `gh` binary that records
+    and validates the exact GitHub API URLs requested."""
+    workflow = _read(".github/workflows/docker.yml")
+    script = _detect_script(workflow)
+
+    runs_path = tmp_path / "runs.json"
+    if raw_runs_response is not None:
+        runs_path.write_text(raw_runs_response)
+    elif last_success_sha:
+        runs_path.write_text(json.dumps({
+            "workflow_runs": [
+                {"head_sha": last_success_sha, "conclusion": "success"},
+            ]
+        }))
+    else:
+        runs_path.write_text(json.dumps({"workflow_runs": []}))
+
+    compare_path = tmp_path / "compare.json"
+    if raw_compare_response is not None:
+        compare_path.write_text(raw_compare_response)
+    else:
+        compare_path.write_text(json.dumps(
+            {"files": [{"filename": f} for f in (files or [])]}
+        ))
+
+    calls_path = tmp_path / "gh_calls.log"
+    calls_path.write_text("")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh_stub = bin_dir / "gh"
+    gh_stub.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$GH_STUB_CALLS"\n'
+        'case "$2" in\n'
+        '  *"/actions/workflows/docker.yml/runs"*) \n'
+        '    if [ "${GH_RUNS_EXIT:-0}" != "0" ]; then exit "$GH_RUNS_EXIT"; fi\n'
+        '    cat "$GH_RUNS_RESPONSE"\n'
+        '    ;;\n'
+        '  *"/compare/"*) \n'
+        '    if [ "${GH_COMPARE_EXIT:-0}" != "0" ]; then exit "$GH_COMPARE_EXIT"; fi\n'
+        '    cat "$GH_COMPARE_RESPONSE"\n'
+        '    ;;\n'
+        '  *)\n'
+        '    echo "unexpected gh api path: $2" >&2\n'
+        '    exit 99\n'
+        '    ;;\n'
+        'esac\n'
+    )
+    gh_stub.chmod(0o755)
+
+    script_path = tmp_path / "detect.sh"
+    script_path.write_text(script)
+    output_path = tmp_path / "github_output"
+    output_path.write_text("")
+
+    env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "EVENT_NAME": event_name,
+        "AFTER": "after1234567890abcdef",
+        "REPO": "owner/repo",
+        "GH_TOKEN": "test-token",
+        "GITHUB_OUTPUT": str(output_path),
+        "GH_RUNS_RESPONSE": str(runs_path),
+        "GH_COMPARE_RESPONSE": str(compare_path),
+        "GH_RUNS_EXIT": str(runs_exit),
+        "GH_COMPARE_EXIT": str(compare_exit),
+        "GH_STUB_CALLS": str(calls_path),
+    }
+    result = subprocess.run(
+        ["bash", str(script_path)], env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, (
+        f"detect script must exit 0 (fail-safe to build), got "
+        f"{result.returncode}: {result.stdout} {result.stderr}"
+    )
+    values = [
+        line.removeprefix("build_docker=")
+        for line in output_path.read_text().splitlines()
+        if line.startswith("build_docker=")
+    ]
+    assert values, (
+        f"detect script wrote no build_docker output; "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    calls = [line for line in calls_path.read_text().splitlines() if line]
+    return values[-1], calls  # last write wins, as in GitHub Actions output files
+
+
+def test_detect_pull_request_never_builds(tmp_path):
+    val, calls = _run_detect(tmp_path, event_name="pull_request")
+    assert val == "false"
+    assert calls == []
+
+
+def test_detect_workflow_dispatch_always_builds(tmp_path):
+    val, calls = _run_detect(tmp_path, event_name="workflow_dispatch")
+    assert val == "true"
+    assert calls == []
+
+
+def test_detect_push_with_no_or_zero_prior_success_builds(tmp_path):
+    val, _ = _run_detect(tmp_path, event_name="push", last_success_sha="")
+    assert val == "true"
+    val, _ = _run_detect(tmp_path, event_name="push", last_success_sha=ZERO_SHA)
+    assert val == "true"
+
+
+def test_detect_push_when_runs_or_compare_api_fails_builds(tmp_path):
+    val, _ = _run_detect(
+        tmp_path, event_name="push",
+        files=["android/app/src/Main.kt"], runs_exit=1,
+    )
+    assert val == "true"
+    val, _ = _run_detect(
+        tmp_path, event_name="push",
+        files=["android/app/src/Main.kt"], compare_exit=1,
+    )
+    assert val == "true"
+
+
+def test_detect_push_with_zero_changed_files_builds(tmp_path):
+    val, _ = _run_detect(tmp_path, event_name="push", files=[])
+    assert val == "true"
+
+
+def test_detect_push_with_300_changed_files_builds(tmp_path):
+    files = [f"android/file{i}.kt" for i in range(300)]
+    val, _ = _run_detect(tmp_path, event_name="push", files=files)
+    assert val == "true"
+
+
+def test_detect_push_with_only_dockerignored_files_skips_build(tmp_path):
+    files = [
+        "android/app/src/Main.kt",
+        "tests/test_app.py",
+        ".github/workflows/release-android.yml",
+        "AGENTS.md",
+    ]
+    val, calls = _run_detect(
+        tmp_path, event_name="push", last_success_sha="goodsha111", files=files,
+    )
+    assert val == "false"
+    assert calls == [
+        "api repos/owner/repo/actions/workflows/docker.yml/runs?branch=main&event=push&status=success&per_page=1",
+        "api repos/owner/repo/compare/goodsha111...after1234567890abcdef",
+    ]
+
+
+def test_detect_push_after_failed_runtime_push_rebuilds(tmp_path):
+    """If push A (app.py) failed/cancelled and push B only touched roadmap.md,
+    comparing from the last successful push S includes both app.py and
+    roadmap.md, so build_docker stays true."""
+    val, calls = _run_detect(
+        tmp_path,
+        event_name="push",
+        last_success_sha="lastsuccessS",
+        files=["app.py", "roadmap.md"],
+    )
+    assert val == "true"
+    assert calls[1] == "api repos/owner/repo/compare/lastsuccessS...after1234567890abcdef"
+
+
+def test_detect_push_with_invalid_json_responses_builds(tmp_path):
+    val, _ = _run_detect(
+        tmp_path, event_name="push", raw_runs_response="not json",
+    )
+    assert val == "true"
+    val, _ = _run_detect(
+        tmp_path, event_name="push", raw_compare_response="this is not json",
+    )
+    assert val == "true"
+
+
+def test_detect_push_with_runtime_file_builds(tmp_path):
+    for filename in ("VERSION", "docs/foo.md", "README.md", "app.py"):
+        val, _ = _run_detect(
+            tmp_path, event_name="push", files=[filename],
+        )
+        assert val == "true", f"{filename} must keep build_docker=true"
 
 
 # ---------------------------------------------------------------------------

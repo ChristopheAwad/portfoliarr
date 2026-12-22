@@ -45,6 +45,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       publish: ${{ steps.state.outputs.publish }}
+      prev_tag: ${{ steps.state.outputs.prev_tag }}
       version: ${{ steps.version.outputs.version }}
       code: ${{ steps.version.outputs.code }}
       tag: ${{ steps.version.outputs.tag }}
@@ -61,29 +62,6 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: "17"
-          distribution: "temurin"
-
-      # Same deterministic license acceptance as the debug workflow: GitHub's
-      # ubuntu runners ship a preinstalled SDK, and AGP reads these hashes
-      # before auto-downloading missing components during the build.
-      - name: Accept Android SDK licenses
-        run: |
-          mkdir -p "$ANDROID_HOME/licenses"
-          printf '%s\n' "8933bad161af4178b1185d1a37fbf41ea5269c55"  > "$ANDROID_HOME/licenses/android-sdk-license"
-          printf '%s\n' "d56f5187479451eabf01fb78af6dfcb131a6481e" >> "$ANDROID_HOME/licenses/android-sdk-license"
-          printf '%s\n' "24333f8a63b6825ea9c5514f83c2829b004d1fee" >> "$ANDROID_HOME/licenses/android-sdk-license"
-
-      # No Gradle build cache and no configuration cache: signing inputs must
-      # not survive a run or be stored in a cache entry.
-      - name: Set up Gradle without caches
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-disabled: true
 
       - name: Validate version and release identity
         id: version
@@ -182,6 +160,7 @@ jobs:
                 fail "Release $TAG exists but does not match the exact contract"
               fi
               printf 'publish=false\n' >> "$GITHUB_OUTPUT"
+              printf 'prev_tag=\n' >> "$GITHUB_OUTPUT"
               printf 'Release %s already exists; leaving it untouched.\n' "$TAG"
               exit 0
               ;;
@@ -207,6 +186,7 @@ jobs:
           tags="$tmp/tags"
           gh api --paginate "repos/${REPO}/tags?per_page=100" --jq '.[].name' > "$tags"
           max_code=0
+          prev_tag=""
           while IFS= read -r tag_name; do
             case "$tag_name" in
               android-*) ;;
@@ -218,6 +198,7 @@ jobs:
             existing_code="${BASH_REMATCH[2]}"
             if [ "$existing_code" -gt "$max_code" ]; then
               max_code="$existing_code"
+              prev_tag="$tag_name"
             fi
           done < "$tags"
 
@@ -226,6 +207,7 @@ jobs:
           fi
 
           printf 'publish=true\n' >> "$GITHUB_OUTPUT"
+          printf 'prev_tag=%s\n' "$prev_tag" >> "$GITHUB_OUTPUT"
           printf 'No existing release for %s; publishing after verification.\n' "$TAG"
 
       # Public metadata only. Checked before the signing key is decoded so a
@@ -259,6 +241,39 @@ jobs:
             fail "The exposed debug certificate is not a valid release certificate"
 
           printf 'sha256=%s\n' "$cert" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java 17
+        if: steps.state.outputs.publish == 'true'
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      # Same deterministic license acceptance as the debug workflow: GitHub's
+      # ubuntu runners ship a preinstalled SDK, and AGP reads these hashes
+      # before auto-downloading missing components during the build.
+      - name: Accept Android SDK licenses
+        if: steps.state.outputs.publish == 'true'
+        run: |
+          mkdir -p "$ANDROID_HOME/licenses"
+          printf '%s\n' "8933bad161af4178b1185d1a37fbf41ea5269c55"  > "$ANDROID_HOME/licenses/android-sdk-license"
+          printf '%s\n' "d56f5187479451eabf01fb78af6dfcb131a6481e" >> "$ANDROID_HOME/licenses/android-sdk-license"
+          printf '%s\n' "24333f8a63b6825ea9c5514f83c2829b004d1fee" >> "$ANDROID_HOME/licenses/android-sdk-license"
+
+      # No Gradle build cache and no configuration cache: signing inputs must
+      # not survive a run or be stored in a cache entry.
+      - name: Set up Gradle without caches
+        if: steps.state.outputs.publish == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-disabled: true
+
+      # JVM unit tests run before the signing keystore is decoded so a broken
+      # build fails without ever touching production signing material.
+      - name: Run JVM unit tests
+        if: steps.state.outputs.publish == 'true'
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --no-configuration-cache --no-build-cache
 
       # The key exists only as a 0700 directory in runner temp for the length
       # of this job. It is never printed, uploaded, or passed to a cache.
@@ -412,6 +427,7 @@ jobs:
           TAG: ${{ needs.build.outputs.tag }}
           ASSET: ${{ needs.build.outputs.asset }}
           EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+          PREV_TAG: ${{ needs.build.outputs.prev_tag }}
         run: |
           set -euo pipefail
 
@@ -488,9 +504,31 @@ jobs:
               ;;
           esac
 
+          # Best-effort changelog from the previous android-* tag. Any API
+          # failure, malformed tag, or unparsable reply leaves changelog empty
+          # and must never fail or block the release.
+          changelog=""
+          if [[ "$PREV_TAG" =~ ^android-[0-9]+\.[0-9]+(\.[0-9]+)?-[1-9][0-9]*$ ]]; then
+            set +e
+            compare_json="$(gh api "repos/${REPO}/compare/${PREV_TAG}...${EXPECTED_SHA}" 2>/dev/null || true)"
+            if [ -n "$compare_json" ]; then
+              changelog="$(printf '%s' "$compare_json" \
+                | jq -r '[.commits[]? | (.commit.message // "") | (split("\n")[0] // "") | select(length > 0)] | .[]' 2>/dev/null \
+                | tr -d '\000-\011\013-\037\177' \
+                | grep -vi 'SHA-256:' \
+                | grep -v '^[[:space:]]*$' \
+                | head -n 20 \
+                | sed 's/^/- /' || true)"
+            fi
+            set -e
+          fi
+
           notes="$tmp/release-notes.md"
           {
             printf 'Android %s (%s)\n\n' "$VERSION" "$VERSION_CODE"
+            if [ -n "$changelog" ]; then
+              printf "### What's new\n\n%s\n\n" "$changelog"
+            fi
             printf 'If you are still on a build signed with the old key, note your server URL, uninstall that build, and install this APK from GitHub. Then sign in and reconnect your widgets.\n\n'
             printf 'If you already use a production-signed build, install this update from Portfoliarr.\n\n'
             printf 'SHA-256: %s\n' "$actual_sha"

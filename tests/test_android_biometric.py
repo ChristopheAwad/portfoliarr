@@ -483,9 +483,63 @@ def test_forget_button_also_clears_the_webview_cookie():
 
 def test_android_ci_runs_the_unit_tests():
     workflow = source(".github/workflows/build-android.yml")
-    assert "./gradlew test" in workflow
-    # And it must not be the only thing: the APK is still the artifact.
-    assert "./gradlew assembleDebug" in workflow
+    # One step runs both: the JVM unit tests and the debug APK build.
+    assert "./gradlew test assembleDebug" in workflow
+
+
+def _ci_trigger_section(workflow, trigger):
+    match = re.search(
+        rf"^  {trigger}:\n(.*?)(?=^  \w|^jobs:)",
+        workflow,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match, f"build-android.yml has no {trigger} trigger"
+    return match.group(1)
+
+
+def test_android_ci_runs_on_pull_requests_to_main():
+    section = _ci_trigger_section(
+        source(".github/workflows/build-android.yml"), "pull_request"
+    )
+    assert "branches: [main]" in section
+    for path in ('"android/**"', '"VERSION"',
+                 '".github/workflows/build-android.yml"'):
+        assert path in section, f"pull_request trigger is missing path {path}"
+
+
+def test_android_ci_push_is_restricted_to_main():
+    section = _ci_trigger_section(
+        source(".github/workflows/build-android.yml"), "push"
+    )
+    assert "branches: [main]" in section
+    for path in ('"android/**"', '"VERSION"',
+                 '".github/workflows/build-android.yml"'):
+        assert path in section, f"push trigger is missing path {path}"
+
+
+def test_android_ci_concurrency_cancels_non_main_but_queues_main():
+    workflow = source(".github/workflows/build-android.yml")
+    assert "concurrency:" in workflow
+    assert "group: build-android-${{ github.ref }}" in workflow
+    # Non-main refs cancel in progress; main queues instead of cancelling,
+    # so a main build is never dropped by a newer push.
+    assert "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}" in workflow
+
+
+def test_android_ci_permissions_are_read_only():
+    workflow = source(".github/workflows/build-android.yml")
+    assert re.search(r"^permissions:\s*\n\s+contents: read\s*$",
+                     workflow, re.MULTILINE)
+
+
+def test_android_ci_build_job_has_a_timeout():
+    workflow = source(".github/workflows/build-android.yml")
+    assert re.search(r"^\s+timeout-minutes: 25\s*$", workflow, re.MULTILINE)
+
+
+def test_android_ci_artifact_retention_is_seven_days():
+    workflow = source(".github/workflows/build-android.yml")
+    assert re.search(r"^\s+retention-days: 7\s*$", workflow, re.MULTILINE)
 
 
 # ── androidx.biometric API contract ──────────────────────────────────────
