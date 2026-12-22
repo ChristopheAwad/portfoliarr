@@ -393,9 +393,8 @@ def test_workflow_header_states_runtime_affecting_latest_contract():
         "header must state :latest reflects the latest runtime-affecting "
         "state of main"
     )
-    assert "skipping Docker rebuilds only when every changed file is already excluded by .dockerignore" in workflow, (
-        "header must state rebuilds are skipped only when every changed "
-        "file is already excluded by .dockerignore"
+    assert "strict subset of .dockerignore" in workflow, (
+        "header must clarify the allowlist is a strict subset of .dockerignore"
     )
 
 
@@ -487,7 +486,6 @@ def test_detect_step_env_and_no_interpolation_in_run_block():
     block = _detect_step_block(workflow)
     for var, expr in (
         ("EVENT_NAME", "${{ github.event_name }}"),
-        ("BEFORE", "${{ github.event.before }}"),
         ("AFTER", "${{ github.sha }}"),
         ("REPO", "${{ github.repository }}"),
         ("GH_TOKEN", "${{ secrets.GITHUB_TOKEN }}"),
@@ -524,44 +522,85 @@ def test_detect_script_defaults_true_before_compare_and_checks_300_first():
         assert pattern in script, f"allowlist must pin {pattern}"
 
 
-def _run_detect(tmp_path, *, event_name, before, files=None, gh_exit=0, raw_response=None):
-    """Run the extracted detect script against a stub `gh` binary."""
+def _run_detect(
+    tmp_path,
+    *,
+    event_name,
+    last_success_sha="lastgood123",
+    files=None,
+    runs_exit=0,
+    compare_exit=0,
+    raw_runs_response=None,
+    raw_compare_response=None,
+):
+    """Run the extracted detect script against a stub `gh` binary that records
+    and validates the exact GitHub API URLs requested."""
     workflow = _read(".github/workflows/docker.yml")
     script = _detect_script(workflow)
 
-    response_path = tmp_path / "compare.json"
-    if raw_response is not None:
-        response_path.write_text(raw_response)
+    runs_path = tmp_path / "runs.json"
+    if raw_runs_response is not None:
+        runs_path.write_text(raw_runs_response)
+    elif last_success_sha:
+        runs_path.write_text(json.dumps({
+            "workflow_runs": [
+                {"head_sha": last_success_sha, "conclusion": "success"},
+            ]
+        }))
     else:
-        response_path.write_text(json.dumps(
+        runs_path.write_text(json.dumps({"workflow_runs": []}))
+
+    compare_path = tmp_path / "compare.json"
+    if raw_compare_response is not None:
+        compare_path.write_text(raw_compare_response)
+    else:
+        compare_path.write_text(json.dumps(
             {"files": [{"filename": f} for f in (files or [])]}
         ))
+
+    calls_path = tmp_path / "gh_calls.log"
+    calls_path.write_text("")
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     gh_stub = bin_dir / "gh"
     gh_stub.write_text(
         "#!/bin/sh\n"
-        'if [ "${GH_STUB_EXIT:-0}" != "0" ]; then exit "$GH_STUB_EXIT"; fi\n'
-        'cat "$GH_STUB_RESPONSE"\n'
+        'printf "%s\\n" "$*" >> "$GH_STUB_CALLS"\n'
+        'case "$2" in\n'
+        '  *"/actions/workflows/docker.yml/runs"*) \n'
+        '    if [ "${GH_RUNS_EXIT:-0}" != "0" ]; then exit "$GH_RUNS_EXIT"; fi\n'
+        '    cat "$GH_RUNS_RESPONSE"\n'
+        '    ;;\n'
+        '  *"/compare/"*) \n'
+        '    if [ "${GH_COMPARE_EXIT:-0}" != "0" ]; then exit "$GH_COMPARE_EXIT"; fi\n'
+        '    cat "$GH_COMPARE_RESPONSE"\n'
+        '    ;;\n'
+        '  *)\n'
+        '    echo "unexpected gh api path: $2" >&2\n'
+        '    exit 99\n'
+        '    ;;\n'
+        'esac\n'
     )
     gh_stub.chmod(0o755)
 
     script_path = tmp_path / "detect.sh"
     script_path.write_text(script)
     output_path = tmp_path / "github_output"
-    output_path.touch()
+    output_path.write_text("")
 
     env = {
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "EVENT_NAME": event_name,
-        "BEFORE": before,
         "AFTER": "after1234567890abcdef",
         "REPO": "owner/repo",
         "GH_TOKEN": "test-token",
         "GITHUB_OUTPUT": str(output_path),
-        "GH_STUB_RESPONSE": str(response_path),
-        "GH_STUB_EXIT": str(gh_exit),
+        "GH_RUNS_RESPONSE": str(runs_path),
+        "GH_COMPARE_RESPONSE": str(compare_path),
+        "GH_RUNS_EXIT": str(runs_exit),
+        "GH_COMPARE_EXIT": str(compare_exit),
+        "GH_STUB_CALLS": str(calls_path),
     }
     result = subprocess.run(
         ["bash", str(script_path)], env=env, capture_output=True, text=True,
@@ -579,40 +618,51 @@ def _run_detect(tmp_path, *, event_name, before, files=None, gh_exit=0, raw_resp
         f"detect script wrote no build_docker output; "
         f"stdout={result.stdout!r} stderr={result.stderr!r}"
     )
-    return values[-1]  # last write wins, as in GitHub Actions output files
+    calls = [line for line in calls_path.read_text().splitlines() if line]
+    return values[-1], calls  # last write wins, as in GitHub Actions output files
 
 
 def test_detect_pull_request_never_builds(tmp_path):
-    assert _run_detect(tmp_path, event_name="pull_request", before="abc123") == "false"
+    val, calls = _run_detect(tmp_path, event_name="pull_request")
+    assert val == "false"
+    assert calls == []
 
 
 def test_detect_workflow_dispatch_always_builds(tmp_path):
-    assert _run_detect(tmp_path, event_name="workflow_dispatch", before="") == "true"
+    val, calls = _run_detect(tmp_path, event_name="workflow_dispatch")
+    assert val == "true"
+    assert calls == []
 
 
-def test_detect_push_with_empty_or_zero_before_builds(tmp_path):
-    assert _run_detect(tmp_path, event_name="push", before="") == "true"
-    assert _run_detect(tmp_path, event_name="push", before=ZERO_SHA) == "true"
+def test_detect_push_with_no_or_zero_prior_success_builds(tmp_path):
+    val, _ = _run_detect(tmp_path, event_name="push", last_success_sha="")
+    assert val == "true"
+    val, _ = _run_detect(tmp_path, event_name="push", last_success_sha=ZERO_SHA)
+    assert val == "true"
 
 
-def test_detect_push_when_gh_api_fails_builds(tmp_path):
-    assert _run_detect(
-        tmp_path, event_name="push", before="before123",
-        files=["android/app/src/Main.kt"], gh_exit=1,
-    ) == "true"
+def test_detect_push_when_runs_or_compare_api_fails_builds(tmp_path):
+    val, _ = _run_detect(
+        tmp_path, event_name="push",
+        files=["android/app/src/Main.kt"], runs_exit=1,
+    )
+    assert val == "true"
+    val, _ = _run_detect(
+        tmp_path, event_name="push",
+        files=["android/app/src/Main.kt"], compare_exit=1,
+    )
+    assert val == "true"
 
 
 def test_detect_push_with_zero_changed_files_builds(tmp_path):
-    assert _run_detect(
-        tmp_path, event_name="push", before="before123", files=[],
-    ) == "true"
+    val, _ = _run_detect(tmp_path, event_name="push", files=[])
+    assert val == "true"
 
 
 def test_detect_push_with_300_changed_files_builds(tmp_path):
     files = [f"android/file{i}.kt" for i in range(300)]
-    assert _run_detect(
-        tmp_path, event_name="push", before="before123", files=files,
-    ) == "true"
+    val, _ = _run_detect(tmp_path, event_name="push", files=files)
+    assert val == "true"
 
 
 def test_detect_push_with_only_dockerignored_files_skips_build(tmp_path):
@@ -622,24 +672,47 @@ def test_detect_push_with_only_dockerignored_files_skips_build(tmp_path):
         ".github/workflows/release-android.yml",
         "AGENTS.md",
     ]
-    assert _run_detect(
-        tmp_path, event_name="push", before="before123", files=files,
-    ) == "false"
+    val, calls = _run_detect(
+        tmp_path, event_name="push", last_success_sha="goodsha111", files=files,
+    )
+    assert val == "false"
+    assert calls == [
+        "api repos/owner/repo/actions/workflows/docker.yml/runs?branch=main&event=push&status=success&per_page=1",
+        "api repos/owner/repo/compare/goodsha111...after1234567890abcdef",
+    ]
 
 
-def test_detect_push_with_invalid_compare_response_builds(tmp_path):
-    assert _run_detect(
-        tmp_path, event_name="push", before="before123",
-        raw_response="this is not json",
-    ) == "true"
+def test_detect_push_after_failed_runtime_push_rebuilds(tmp_path):
+    """If push A (app.py) failed/cancelled and push B only touched roadmap.md,
+    comparing from the last successful push S includes both app.py and
+    roadmap.md, so build_docker stays true."""
+    val, calls = _run_detect(
+        tmp_path,
+        event_name="push",
+        last_success_sha="lastsuccessS",
+        files=["app.py", "roadmap.md"],
+    )
+    assert val == "true"
+    assert calls[1] == "api repos/owner/repo/compare/lastsuccessS...after1234567890abcdef"
+
+
+def test_detect_push_with_invalid_json_responses_builds(tmp_path):
+    val, _ = _run_detect(
+        tmp_path, event_name="push", raw_runs_response="not json",
+    )
+    assert val == "true"
+    val, _ = _run_detect(
+        tmp_path, event_name="push", raw_compare_response="this is not json",
+    )
+    assert val == "true"
 
 
 def test_detect_push_with_runtime_file_builds(tmp_path):
     for filename in ("VERSION", "docs/foo.md", "README.md", "app.py"):
-        assert _run_detect(
-            tmp_path, event_name="push", before="before123",
-            files=[filename],
-        ) == "true", f"{filename} must keep build_docker=true"
+        val, _ = _run_detect(
+            tmp_path, event_name="push", files=[filename],
+        )
+        assert val == "true", f"{filename} must keep build_docker=true"
 
 
 # ---------------------------------------------------------------------------

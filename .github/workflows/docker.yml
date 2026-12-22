@@ -2,7 +2,10 @@
 #
 # The contract: ghcr.io/christopheawad/portfoliarr:latest always reflects
 # the latest runtime-affecting state of main — but ONLY states of main
-# that passed the full pytest suite, and skipping Docker rebuilds only when every changed file is already excluded by .dockerignore.
+# that passed the full pytest suite. Docker rebuilds are skipped only when
+# every file changed since the last successful main push falls inside the
+# explicit non-runtime allowlist (android/, tests/, Android workflows, and
+# ignored repo-doc Markdown files — a strict subset of .dockerignore).
 # The server decides when to adopt an update
 # (`docker compose pull && docker compose up -d`); CI never touches it.
 #
@@ -38,7 +41,6 @@ jobs:
         id: changes
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -59,12 +61,23 @@ jobs:
             exit 0
           fi
 
-          zero_sha="0000000000000000000000000000000000000000"
-          if [ -z "$BEFORE" ] || [ "$BEFORE" = "$zero_sha" ]; then
+          # Compare against the last successful push run on main rather than
+          # github.event.before so a failed or superseded runtime push followed
+          # by a docs-only push still rebuilds :latest.
+          if ! runs_response=$(gh api "repos/${REPO}/actions/workflows/docker.yml/runs?branch=main&event=push&status=success&per_page=1"); then
             exit 0
           fi
 
-          if ! response=$(gh api "repos/${REPO}/compare/${BEFORE}...${AFTER}"); then
+          if ! last_sha=$(printf '%s' "$runs_response" | jq -r --arg after "$AFTER" '[.workflow_runs[]? | select(.conclusion == "success" and .head_sha != $after)] | .[0].head_sha // ""'); then
+            exit 0
+          fi
+
+          zero_sha="0000000000000000000000000000000000000000"
+          if [ -z "$last_sha" ] || [ "$last_sha" = "$zero_sha" ]; then
+            exit 0
+          fi
+
+          if ! response=$(gh api "repos/${REPO}/compare/${last_sha}...${AFTER}"); then
             exit 0
           fi
 

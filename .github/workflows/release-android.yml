@@ -513,7 +513,7 @@ jobs:
             compare_json="$(gh api "repos/${REPO}/compare/${PREV_TAG}...${EXPECTED_SHA}" 2>/dev/null || true)"
             if [ -n "$compare_json" ]; then
               changelog="$(printf '%s' "$compare_json" \
-                | jq -r '[.commits[]? | (.commit.message // empty) | split("\n")[0]] | .[]' 2>/dev/null \
+                | jq -r '[.commits[]? | (.commit.message // "") | (split("\n")[0] // "") | select(length > 0)] | .[]' 2>/dev/null \
                 | tr -d '\000-\011\013-\037\177' \
                 | grep -vi 'SHA-256:' \
                 | grep -v '^[[:space:]]*$' \
