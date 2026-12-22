@@ -435,6 +435,12 @@ def test_workflow_packages_write_scoped_to_build_job_only():
     assert "packages: write" not in test_job, (
         "test job must stay read-only (no packages: write)"
     )
+    assert "actions: read" in test_job, (
+        "test job needs actions: read to query prior docker.yml runs"
+    )
+    assert "contents: read" in test_job, (
+        "test job must keep contents: read"
+    )
     build_job = _job_section(workflow, "  build-and-push:\n")
     assert "packages: write" in build_job, (
         "build-and-push job must carry packages: write"

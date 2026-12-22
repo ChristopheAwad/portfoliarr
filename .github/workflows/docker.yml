@@ -33,6 +33,9 @@ jobs:
   test:
     name: pytest
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 15
     outputs:
       build_docker: ${{ steps.changes.outputs.build_docker }}
