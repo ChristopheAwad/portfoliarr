@@ -318,6 +318,101 @@ def test_release_workflow_never_interpolates_expressions_into_shell():
             "put Actions expressions in env: and read environment variables in shell"
 
 
+def _step_block(wf, name):
+    start = wf.index(f"- name: {name}")
+    nxt = re.search(r"\n\s+- name:", wf[start + 1:])
+    end = start + 1 + nxt.start() if nxt else len(wf)
+    return wf[start:end]
+
+
+def test_release_workflow_fails_fast_before_toolchain_setup():
+    wf = source(WORKFLOW)
+    early = (
+        "Validate version and release identity",
+        "Check release state and version ordering",
+        "Validate release certificate metadata",
+    )
+    late = (
+        "Set up Java 17",
+        "Accept Android SDK licenses",
+        "Set up Gradle without caches",
+    )
+    for name in early:
+        assert name in wf, f"missing early fail-fast step {name}"
+        for other in late:
+            assert wf.index(name) < wf.index(other), \
+                f"{name} must run before {other} so a bad version or " \
+                "already-published release fails before toolchain setup"
+    for name in late:
+        block = _step_block(wf, name)
+        assert "if: steps.state.outputs.publish == 'true'" in block, \
+            f"{name} must be skipped when publish is false"
+
+
+def test_release_workflow_runs_jvm_tests_before_keystore_decode():
+    wf = source(WORKFLOW)
+    body = yaml_code(wf)
+    assert "- name: Run JVM unit tests" in wf, \
+        "the JVM unit tests must gate the signed build"
+    assert wf.index("Set up Gradle without caches") < \
+        wf.index(":app:testDebugUnitTest") < wf.index("base64 --decode"), \
+        "unit tests must run after Gradle setup and before the keystore decode"
+    block = _step_block(wf, "Run JVM unit tests")
+    assert "if: steps.state.outputs.publish == 'true'" in block
+    assert "working-directory: android" in block
+    assert ":app:testDebugUnitTest" in block
+    for flag in ("--no-daemon", "--no-configuration-cache", "--no-build-cache"):
+        assert flag in block, f"unit-test run must keep {flag}"
+    assert body.index(":app:testDebugUnitTest") < body.index("base64 --decode")
+
+
+def test_release_workflow_exposes_prev_tag_to_publisher():
+    wf = source(WORKFLOW)
+    body = yaml_code(wf)
+    assert "prev_tag: ${{ steps.state.outputs.prev_tag }}" in body, \
+        "the build job must expose prev_tag for the publisher"
+    assert "PREV_TAG: ${{ needs.build.outputs.prev_tag }}" in body, \
+        "the publisher must receive prev_tag as PREV_TAG"
+    assert 'prev_tag=""' in body, \
+        "prev_tag must start empty when no earlier android-* tag exists"
+    assert 'prev_tag="$tag_name"' in body, \
+        "prev_tag must track the tag holding the maximum published code"
+    assert "printf 'prev_tag=%s\\n'" in body, \
+        "the state step must emit prev_tag to GITHUB_OUTPUT"
+
+
+def test_release_workflow_changelog_is_best_effort_and_safe():
+    body = yaml_code(source(WORKFLOW))
+    assert "PREV_TAG: ${{ needs.build.outputs.prev_tag }}" in body
+    assert r'[[ "$PREV_TAG" =~ ^android-[0-9]+\.[0-9]+(\.[0-9]+)?-[1-9][0-9]*$ ]]' in body, \
+        "changelog generation must validate the PREV_TAG format first"
+    assert 'gh api "repos/${REPO}/compare/${PREV_TAG}...${EXPECTED_SHA}"' in body, \
+        "the changelog must compare PREV_TAG against the release commit"
+    start = body.index('[[ "$PREV_TAG" =~')
+    end = body.index("notes=", start)
+    segment = body[start:end]
+    assert "set +e" in segment, \
+        "changelog generation must be guarded so it can never fail the release"
+    assert "|| true" in segment, \
+        "a GitHub API failure must never block publishing"
+    assert r'split("\n")[0]' in segment, \
+        "only the first line of each commit message may be used"
+    assert "tr -d" in segment, \
+        "control characters must be stripped from commit subjects"
+    assert "grep -vi" in segment and "SHA-256:" in segment, \
+        "commit subjects containing SHA-256: must be filtered case-insensitively"
+    assert "head -n 20" in segment, "the changelog must cap at 20 entries"
+    assert 'if [ -n "$changelog" ]' in body, \
+        "the changelog section is included only when non-empty"
+    whats_new = body.index("### What's new")
+    assert whats_new < \
+        body.index("If you are still on a build signed with the old key"), \
+        "What's new must precede the install instructions"
+    assert whats_new < body.index("SHA-256: %s", whats_new), \
+        "What's new must precede the final SHA-256 line"
+    assert whats_new < body.index("gh release create")
+
+
 # ── Manifest and FileProvider ────────────────────────────────────────────
 
 MANIFEST = "android/app/src/main/AndroidManifest.xml"

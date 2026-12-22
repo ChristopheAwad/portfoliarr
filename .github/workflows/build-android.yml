@@ -17,16 +17,32 @@
 
 name: Build Android APK
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 on:
   push:
+    branches: [main]
     paths:
       - "android/**"
       - "VERSION"
+      - ".github/workflows/build-android.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "VERSION"
+      - ".github/workflows/build-android.yml"
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v4
@@ -57,12 +73,8 @@ jobs:
       # and they are the only automated coverage this app has — nothing in
       # pytest can compile Kotlin, and the rest of the biometric flow is
       # covered by the on-device GUI check only.
-      - name: Run JVM unit tests
-        run: ./gradlew test
-        working-directory: android
-
-      - name: Build debug APK
-        run: ./gradlew assembleDebug
+      - name: Run JVM unit tests and build debug APK
+        run: ./gradlew test assembleDebug
         working-directory: android
 
       # Each runner uses its own debug key. Test artifacts may require a fresh
@@ -71,3 +83,4 @@ jobs:
         with:
           name: portfoliarr-debug-${{ github.run_number }}
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
