@@ -221,6 +221,26 @@ let ledgerHasResult = false;
 // stale actions markLedgerUnavailable just removed.
 let ledgerStale = false;
 
+// --- #69 summary groups + snapshot state -----------------------------------
+// lastGroups (normalized view=summary group objects) is the single source
+// of truth for rendering/sorting/quick-sell/bulk-delete/privacy/telemetry;
+// expandedDetails caches lazily fetched per-ticker rows for Edit/Delete.
+// ledgerSnapshotPending is DISTINCT from ledgerStale: pending means cached
+// snapshot numbers are on screen (muted, actions suppressed) awaiting the
+// live fetch, while stale means a live fetch failed and live cells show "—".
+let lastGroups = [];
+let lastTotalTransactions = 0;
+const expandedDetails = new Map(); // ticker -> decorated tx rows
+const detailErrors = new Set(); // tickers whose lazy detail fetch failed
+const detailLoading = new Set(); // tickers with a detail fetch in flight
+let ledgerSnapshotPending = false;
+let snapshotPaintedKey = null; // "userId:portfolioId" already painted
+let liveLedgerForSnapshot = null; // {epoch, portfolioId, includeClosed, ...}
+let liveRealizedForSnapshot = null; // {epoch, portfolioId, total_realized}
+// (Named locally — common.js may already own LEDGER_SNAPSHOT_PREFIX in
+// the shared script scope; a second const of the same name would not parse.)
+const LEDGER_PAGE_SNAPSHOT_PREFIX = "portfoliarr_ledger_v1:";
+
 // The Price field's accurate-value state — the split between what the EYE
 // sees and what the LEDGER stores:
 //   autofillPrice — the FULL-precision price behind a cosmetic 2-decimal
@@ -300,6 +320,226 @@ function latestBuyDate(transactions) {
 // another portfolio's date or a date whose rows are gone.
 function paintLatestBuy(date) {
     latestBuyDateEl.textContent = date || "—";
+}
+
+// --- #69 helpers: prefs, snapshot key/visuals, payload normalization -------
+function showClosedPositionsPref() {
+    try { return localStorage.getItem("showClosedPositions") === "true"; }
+    catch { return false; }
+}
+function ledgerHiddenByPrivacy() {
+    return !!(hideLedgerToggle && hideLedgerToggle.dataset.hidden === "true");
+}
+function ledgerSnapshotKeyFor(userId, portfolioId) {
+    return `${LEDGER_PAGE_SNAPSHOT_PREFIX}${userId}:${portfolioId}`;
+}
+function currentLedgerSnapshotKey() {
+    const userId = (typeof getCurrentUserId === "function")
+        ? getCurrentUserId()
+        : document.body?.dataset?.userId;
+    const portfolioId = currentPortfolioId();
+    return (userId && portfolioId)
+        ? ledgerSnapshotKeyFor(userId, portfolioId) : null;
+}
+function clearStaleVisual(el) {
+    if (!el || !el.classList) return;
+    el.classList.remove("portfolio-stale");
+    if (typeof el.removeAttribute === "function") el.removeAttribute("aria-busy");
+}
+function setStaleVisual(el) {
+    if (!el || !el.classList) return;
+    el.classList.add("portfolio-stale");
+    if (typeof el.setAttribute === "function") el.setAttribute("aria-busy", "true");
+}
+function ledgerCardEl() { return document.querySelector(".ledger-card"); }
+function closedSalesTotalEl() { return document.querySelector(".closed-sales-total"); }
+
+// One summary group, normalized to the view=summary schema (nulls kept).
+function normalizeSummaryGroup(g) {
+    if (!g || typeof g.ticker !== "string") throw new Error("Invalid ledger response");
+    return {
+        ticker: g.ticker,
+        tx_count: Number.isFinite(g.tx_count) ? g.tx_count : 0,
+        net_qty: Number.isFinite(g.net_qty) ? g.net_qty : 0,
+        currency: g.currency || null,
+        display_currency: g.display_currency || g.currency || null,
+        avg_cost: g.avg_cost ?? null,
+        quoted: g.quoted === true,
+        price_now: g.price_now ?? null,
+        value: g.value ?? null,
+        cost_basis: g.cost_basis ?? null,
+        total_gain: g.total_gain ?? null,
+        total_gain_pct: g.total_gain_pct ?? null,
+        day_gain: g.day_gain ?? null,
+        day_gain_pct: g.day_gain_pct ?? null,
+    };
+}
+
+// Legacy flat-array payload -> summary groups + embedded detail rows, so
+// expanding a group from an old-style reply needs no per-ticker fetch.
+function groupsFromLegacyRows(transactions) {
+    const byTicker = new Map();
+    for (const tx of transactions) {
+        if (!tx || typeof tx.ticker !== "string") continue;
+        if (!byTicker.has(tx.ticker)) byTicker.set(tx.ticker, []);
+        byTicker.get(tx.ticker).push(tx);
+    }
+    const groups = [];
+    for (const [ticker, txs] of byTicker) {
+        let netQty = 0;
+        for (const tx of txs) netQty += tx.transaction_type === "BUY" ? tx.qty : -tx.qty;
+        const first = txs[0] || {};
+        groups.push({
+            ticker, tx_count: txs.length, net_qty: netQty,
+            currency: first.currency || null,
+            display_currency: first.display_currency || first.currency || null,
+            avg_cost: first.group_avg_cost ?? null,
+            quoted: first.price_now !== undefined && first.price_now !== null,
+            price_now: first.price_now ?? null,
+            value: first.group_value ?? null,
+            cost_basis: first.group_cost_basis ?? null,
+            total_gain: first.group_total_gain ?? null,
+            total_gain_pct: first.group_total_gain_pct ?? null,
+            day_gain: first.group_day_gain ?? null,
+            day_gain_pct: first.group_day_gain_pct ?? null,
+        });
+    }
+    return { groups, embeddedDetails: byTicker };
+}
+
+// Accept either the view=summary object or a legacy flat array. Malformed
+// objects (no valid groups array / total_transactions) are rejected.
+function normalizeLedgerPayload(data) {
+    if (Array.isArray(data)) {
+        const { groups, embeddedDetails } = groupsFromLegacyRows(data);
+        return {
+            groups, total_transactions: data.length,
+            latest_buy_date: latestBuyDate(data), embeddedDetails,
+        };
+    }
+    if (!data || typeof data !== "object" || !Array.isArray(data.groups) ||
+        !Number.isInteger(data.total_transactions) ||
+        data.total_transactions < 0) {
+        throw new Error("Invalid ledger response");
+    }
+    return {
+        groups: data.groups.map(normalizeSummaryGroup),
+        total_transactions: data.total_transactions,
+        latest_buy_date: (typeof data.latest_buy_date === "string")
+            ? data.latest_buy_date : null,
+        embeddedDetails: null,
+    };
+}
+
+// Row-level Edit/Delete lookup: expanded detail rows first, then the legacy
+// flat cache (kept in sync for array payloads).
+function findTxById(id) {
+    for (const txs of expandedDetails.values()) {
+        const hit = txs.find((t) => t.id === id);
+        if (hit) return hit;
+    }
+    return lastTransactions.find((t) => t.id === id) || null;
+}
+function findGroup(ticker) {
+    return lastGroups.find((g) => g.ticker === ticker) || null;
+}
+
+// Coordinated snapshot save: runs after EITHER live ledger or realized
+// settles. Writes only current-epoch/portfiolio CAD data, unmasked, <=200
+// groups (never truncated — over the cap any prior snapshot is removed).
+function persistLedgerSnapshot() {
+    if (ledgerHiddenByPrivacy()) return;
+    if (ledgerCurrencyParam() !== "currency=CAD") return;
+    const live = liveLedgerForSnapshot;
+    if (!live || live.epoch !== portfolioEpoch() ||
+        live.portfolioId !== currentPortfolioId()) return;
+    const key = currentLedgerSnapshotKey();
+    if (!key) return;
+    if (live.groups.length > 200) {
+        try { localStorage.removeItem(key); } catch { /* best-effort */ }
+        return;
+    }
+    const realizedLive = liveRealizedForSnapshot &&
+        liveRealizedForSnapshot.epoch === portfolioEpoch() &&
+        liveRealizedForSnapshot.portfolioId === currentPortfolioId();
+    try {
+        localStorage.setItem(key, JSON.stringify({
+            v: 1, currency: "CAD", include_closed: live.includeClosed,
+            latest_buy_date: live.latest_buy_date,
+            total_transactions: live.total_transactions,
+            groups: live.groups,
+            total_realized: realizedLive ? liveRealizedForSnapshot.total_realized : null,
+            has_realized: !!realizedLive,
+        }));
+    } catch { /* storage full/unavailable — snapshot is best-effort */ }
+}
+
+// Mutation invalidation: drop the stored snapshot AND both live trackers
+// before refetching, so a fast ledger reply cannot re-save a stale total.
+function invalidateLedgerSnapshot() {
+    liveLedgerForSnapshot = null;
+    liveRealizedForSnapshot = null;
+    const key = currentLedgerSnapshotKey();
+    if (key) { try { localStorage.removeItem(key); } catch { /* best-effort */ } }
+}
+
+function paintRealizedTotal(total) {
+    realizedTotalEl.textContent = total === null || total === undefined
+        ? "—" : formatSigned(total, "CAD");
+    realizedTotalEl.classList.toggle("pos", total !== null && total >= 0);
+    realizedTotalEl.classList.toggle("neg", total !== null && total < 0);
+}
+
+// Instant first paint from a valid snapshot. Returns true when painted.
+// Never reads storage while privacy-masked; corrupt/mismatched snapshots
+// are ignored. No perfMark here — marks fire only on live completion.
+function tryPaintLedgerSnapshot() {
+    if (ledgerHiddenByPrivacy()) return false;
+    if (ledgerCurrencyParam() !== "currency=CAD") return false;
+    const userId = (typeof getCurrentUserId === "function")
+        ? getCurrentUserId() : document.body?.dataset?.userId;
+    const portfolioId = currentPortfolioId();
+    if (!userId || !portfolioId) return false;
+    const paintKey = `${userId}:${portfolioId}`;
+    if (snapshotPaintedKey === paintKey) return false;
+    let snapshot = null;
+    try {
+        const raw = localStorage.getItem(ledgerSnapshotKeyFor(userId, portfolioId));
+        if (!raw) return false;
+        snapshot = JSON.parse(raw);
+    } catch { return false; }
+    if (!snapshot || snapshot.v !== 1 || snapshot.currency !== "CAD" ||
+        snapshot.include_closed !== showClosedPositionsPref() ||
+        !Array.isArray(snapshot.groups) || snapshot.groups.length > 200 ||
+        !Number.isInteger(snapshot.total_transactions) ||
+        snapshot.total_transactions < 0) return false;
+    if (snapshot.latest_buy_date !== null &&
+        snapshot.latest_buy_date !== undefined &&
+        typeof snapshot.latest_buy_date !== "string") return false;
+    if (snapshot.has_realized === true &&
+        snapshot.total_realized !== null &&
+        snapshot.total_realized !== undefined &&
+        !Number.isFinite(snapshot.total_realized)) return false;
+    let groups;
+    try { groups = snapshot.groups.map(normalizeSummaryGroup); }
+    catch { return false; }
+    lastGroups = groups;
+    lastTotalTransactions = snapshot.total_transactions;
+    lastTransactions = [];
+    expandedDetails.clear();
+    detailErrors.clear();
+    ledgerSnapshotPending = true;
+    ledgerStale = false;
+    ledgerHasResult = true;
+    snapshotPaintedKey = paintKey;
+    paintLatestBuy(snapshot.latest_buy_date || null);
+    renderLedger();
+    setStaleVisual(ledgerCardEl());
+    if (snapshot.has_realized === true) {
+        paintRealizedTotal(snapshot.total_realized ?? null);
+        setStaleVisual(closedSalesTotalEl());
+    }
+    return true;
 }
 
 // Replace the tbody's contents with one full-width message row (empty
@@ -708,7 +948,21 @@ function groupSortKeys(txs) {
     };
 }
 
-function buildGroupRow(ticker, txs) {
+// The same sort-key shape, read straight off one normalized summary group.
+function groupKeysFromGroup(group) {
+    return {
+        netQty: group.net_qty,
+        avgCost: group.avg_cost ?? null,
+        value: group.value ?? null,
+        totalGain: group.total_gain ?? null,
+        totalGainPct: group.total_gain_pct ?? null,
+        dayGain: group.day_gain ?? null,
+        dayGainPct: group.day_gain_pct ?? null,
+    };
+}
+
+function buildGroupRow(group) {
+    const ticker = group.ticker;
     const row = document.createElement("tr");
     row.className = "ledger-group";
     row.dataset.ticker = ticker; // click-handler hook: find by meaning
@@ -722,7 +976,7 @@ function buildGroupRow(ticker, txs) {
     caret.className = "caret";
     caret.append(icon("caret"));
     dateCell.append(caret, document.createTextNode(
-        txs.length === 1 ? " 1 txn" : ` ${txs.length} txns`));
+        group.tx_count === 1 ? " 1 txn" : ` ${group.tx_count} txns`));
 
     // Deliberately blank: a group has no single type — the BUY/SELL mix
     // becomes visible when expanded.
@@ -742,7 +996,7 @@ function buildGroupRow(ticker, txs) {
     tickerEl.append(tickerLink);
     tickerCell.append(tickerEl);
 
-    const { netQty, avgCost } = groupSortKeys(txs);
+    const { netQty, avgCost } = groupKeysFromGroup(group);
     const qtyCell = document.createElement("td");
     qtyCell.className = "num";
     qtyCell.textContent = formatNumber(netQty, 4);
@@ -750,9 +1004,7 @@ function buildGroupRow(ticker, txs) {
     // One display currency for the whole group — read ONCE and shared by
     // the Price cell and the live cells below, so the two render paths
     // can never label the same row with different currencies.
-    // (Backend construction keeps the group homogeneous — except for a
-    // mixed-currency unquoted group, which sends avg_cost null anyway.)
-    const currency = txs[0].display_currency || txs[0].currency;
+    const currency = group.display_currency || group.currency;
 
     // The parent Price is the backend's average acquisition price for
     // the CURRENT open position (average-cost pool of stored facts — a
@@ -771,7 +1023,10 @@ function buildGroupRow(ticker, txs) {
     const feeCell = document.createElement("td"); // no single fee for a group
 
     // --- Live cells (all-or-nothing per group, like the detail rows) ---
-    const hasLive = !ledgerStale && txs[0].price_now !== undefined;
+    // Snapshot-pending cached numbers DO render here: ledgerStale is false
+    // while pending, only the card-level stale styling marks them muted.
+    const hasLive = !ledgerStale && group.quoted &&
+        group.price_now !== null && group.price_now !== undefined;
 
     const valueCell = document.createElement("td");
     valueCell.className = "num ledger-live";
@@ -789,19 +1044,20 @@ function buildGroupRow(ticker, txs) {
         // Price and every live cell). In CAD mode that's "CAD"; in
         // native mode the group's own trading currency.
 
-        // The same aggregates groupSortKeys reads for sorting — render
-        // them here so the table and the sort order can never disagree.
+        // The same aggregates the sorter reads — render them here so the
+        // table and the sort order can never disagree.
         const { value, totalGain, totalGainPct, dayGain, dayGainPct } =
-            groupSortKeys(txs);
+            groupKeysFromGroup(group);
 
-        valueCell.textContent = `${formatNumber(value)} ${currency}`;
-        gainCell.textContent = formatSigned(totalGain, currency);
+        valueCell.textContent = value === null ? "—" : `${formatNumber(value)} ${currency}`;
+        gainCell.textContent = totalGain === null ? "—" : formatSigned(totalGain, currency);
         gainPctCell.textContent = totalGainPct === null
             ? "—"
             : `${totalGainPct >= 0 ? "+" : ""}${totalGainPct.toFixed(2)}%`;
-        dayGainCell.textContent = formatSigned(dayGain, currency);
-        dayPctCell.textContent =
-            `${dayGainPct >= 0 ? "+" : ""}${dayGainPct.toFixed(2)}%`;
+        dayGainCell.textContent = dayGain === null ? "—" : formatSigned(dayGain, currency);
+        dayPctCell.textContent = dayGainPct === null
+            ? "—"
+            : `${dayGainPct >= 0 ? "+" : ""}${dayGainPct.toFixed(2)}%`;
 
         // Colour the sums with the same pos/neg rule as the detail rows —
         // with one guard: a null pct gets no colour, because "—" is
@@ -853,9 +1109,11 @@ function buildGroupRow(ticker, txs) {
     //      single row's confirm dialog: it destroys many immutable facts
     //      at once, no undo.
     const actionsCell = document.createElement("td");
-    const priceNow = txs[0].price_now;
+    const priceNow = group.price_now;
+    // Both group actions are suppressed while a snapshot paint is pending:
+    // cached numbers must never be acted on before live truth lands.
     const canSell =
-        !ledgerStale && netQty > 1e-9
+        !ledgerStale && !ledgerSnapshotPending && netQty > 1e-9
         && Number.isFinite(priceNow) && priceNow > 0;
     if (canSell) {
         const sellBtn = document.createElement("button");
@@ -869,15 +1127,17 @@ function buildGroupRow(ticker, txs) {
         sellBtn.dataset.ticker = ticker; // which group this button is
         actionsCell.append(sellBtn);
     }
-    const deleteTickerBtn = document.createElement("button");
-    // Classes: .tx-action-btn.delete borrows the detail rows' delete
-    // styling; .ticker-delete-btn is the JS hook that keeps the delegated
-    // listener's bulk branch from being confused with the single-row one.
-    deleteTickerBtn.className = "tx-action-btn delete ticker-delete-btn";
-    deleteTickerBtn.append(icon("trash"));
-    deleteTickerBtn.title = `Delete ALL ${ticker} transactions`;
-    deleteTickerBtn.dataset.ticker = ticker; // which group this button is
-    actionsCell.append(deleteTickerBtn);
+    if (!ledgerSnapshotPending) {
+        const deleteTickerBtn = document.createElement("button");
+        // Classes: .tx-action-btn.delete borrows the detail rows' delete
+        // styling; .ticker-delete-btn is the JS hook that keeps the delegated
+        // listener's bulk branch from being confused with the single-row one.
+        deleteTickerBtn.className = "tx-action-btn delete ticker-delete-btn";
+        deleteTickerBtn.append(icon("trash"));
+        deleteTickerBtn.title = `Delete ALL ${ticker} transactions`;
+        deleteTickerBtn.dataset.ticker = ticker; // which group this button is
+        actionsCell.append(deleteTickerBtn);
+    }
 
     // Same keyed-append as buildTxRow above — the two builders MUST order
     // cells identically, and sourcing the order from the same
@@ -976,12 +1236,20 @@ function exitEditMode() {
 // the dropdown and deep-link prefills use. A user edit still wins at submit
 // (priceEdited flips on the input event; this programmatic fill leaves it
 // false).
-function prepareFullSale(ticker, txs) {
-    // groupSortKeys is the documented single source for the group's exact
-    // net quantity — reusing it here means the prepared sale can never
-    // drift from the number the row displays.
-    const { netQty } = groupSortKeys(txs);
-    const livePrice = txs[0] ? txs[0].price_now : undefined;
+function prepareFullSale(tickerOrGroup, txs) {
+    // Primary path reads the summary group (net_qty + native price_now);
+    // the array path keeps the old (ticker, txs) call shape working.
+    let ticker, netQty, livePrice;
+    if (tickerOrGroup && typeof tickerOrGroup === "object" && !Array.isArray(tickerOrGroup)) {
+        ticker = tickerOrGroup.ticker;
+        netQty = tickerOrGroup.net_qty;
+        livePrice = tickerOrGroup.price_now;
+    } else {
+        ticker = tickerOrGroup;
+        ({ netQty } = groupSortKeys(txs || []));
+        livePrice = txs && txs[0] ? txs[0].price_now : undefined;
+    }
+    if (ledgerSnapshotPending) return; // never sell off cached numbers
     if (!(netQty > 1e-9) || !Number.isFinite(livePrice) || !(livePrice > 0)) {
         return; // position gone or quote missing — nothing to prepare
     }
@@ -1022,8 +1290,66 @@ function buildTickerDetails(ticker, txs) {
 // their group (the backend's order). With no sort clicked the groups keep
 // first-appearance order = backend order = most recently transacted ticker
 // on top.
-function renderLedger(transactions) {
-    if (transactions.length === 0) {
+function buildDetailMessageRow(ticker, text) {
+    const row = document.createElement("tr");
+    row.className = "tx-detail ledger-detail-message";
+    row.dataset.ticker = ticker;
+    const cell = document.createElement("td");
+    cell.colSpan = 12;
+    cell.className = "empty-state";
+    cell.textContent = text;
+    row.append(cell);
+    return row;
+}
+
+// A superseded detail reply is discarded, but if the group is still
+// expanded under the CURRENT epoch/currency, re-render so the fresh
+// render path starts the load it actually wants.
+function retryDetailIfWanted(ticker, epoch) {
+    if (ledgerHasResult && epoch === portfolioEpoch() &&
+        expandedTickers.has(ticker) && !expandedDetails.has(ticker) &&
+        !detailErrors.has(ticker)) {
+        renderLedger();
+    }
+}
+
+// Lazily fetch one expanded group's detail rows. Guarded by epoch,
+// currency, ledgerRequestId, and still-expanded — a collapse, portfolio
+// switch, or currency switch discards the late reply.
+function loadTickerDetails(ticker) {
+    if (detailLoading.has(ticker)) return;
+    detailLoading.add(ticker);
+    const epoch = portfolioEpoch();
+    const currency = ledgerCurrencyParam();
+    const requestId = ledgerRequestId;
+    const isCurrent = () => epoch === portfolioEpoch()
+        && currency === ledgerCurrencyParam()
+        && requestId === ledgerRequestId
+        && expandedTickers.has(ticker);
+    fetch(`/api/transactions/ticker/${encodeURIComponent(ticker)}${portfolioQuery()}&${currency}`)
+        .then((response) => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.json();
+        })
+        .then((rows) => {
+            detailLoading.delete(ticker);
+            if (!isCurrent()) { retryDetailIfWanted(ticker, epoch); return; }
+            if (!Array.isArray(rows)) throw new Error("Invalid ticker response");
+            expandedDetails.set(ticker, rows);
+            detailErrors.delete(ticker);
+            renderLedger();
+        })
+        .catch((err) => {
+            detailLoading.delete(ticker);
+            if (!isCurrent()) { retryDetailIfWanted(ticker, epoch); return; }
+            console.error("ledger detail refresh failed:", err);
+            detailErrors.add(ticker);
+            renderLedger();
+        });
+}
+
+function renderLedger() {
+    if (lastTotalTransactions === 0) {
         setLedgerMessage(
             "No transactions yet — log your first buy in the form above, " +
             "or paste an import.");
@@ -1045,59 +1371,49 @@ function renderLedger(transactions) {
     // backend-originated text execute as markup.
     ledgerBody.textContent = "";
 
-    // A Map remembers insertion order (a plain object's key order isn't a
-    // promise we want to lean on) — exactly the "newest ticker first"
-    // grouping we want.
-    const groups = new Map();
-    for (const tx of transactions) {
-        if (!groups.has(tx.ticker)) groups.set(tx.ticker, []);
-        groups.get(tx.ticker).push(tx);
-    }
-
     // Sorting an array is stable in modern JS: equal keys keep their
     // current (insertion) order, so a tie between two groups falls back to
     // the backend's newest-first order. Baked into sortGroupRows below.
-    const groupRows = sortGroupRows(groups);
+    const groupRows = sortGroupRows(lastGroups);
 
     // Hide closed positions unless the user opted in (Preferences →
-    // "Show closed positions"). Read HERE, per render — the poll rebuilds
-    // the tbody every 60s, so a flip on /preferences reaches this page
-    // within one cycle, no event wiring needed. netQty is the SAME fact-
-    // arithmetic sum (Σ buys − sells, groupSortKeys) the group row's Qty
-    // cell shows — it needs no price, so it works for unquoted and
-    // delisted tickers too, whose live group fields are absent. The keep
-    // condition is a TOLERANCE, not !== 0: fractional qtys (the
-    // importer's 6-decimal flagship) leave binary residue — 0.1 + 0.2 −
-    // 0.3 is 5.55e-17 — and an exact check would resurrect sold-out
-    // fractional tickers as phantom "0.0000" rows. A real short
-    // (negative netQty) is an active position and stays.
-    // Presentation only: the stored transactions (the Closed sales cost
-    // basis) are never touched.
+    // "Show closed positions"). With view=summary the backend already
+    // omits flat groups when include_closed=0; this filter keeps legacy
+    // array payloads (and a pref flipped mid-flight) honest too. The keep
+    // condition is a TOLERANCE, not !== 0: fractional residue (0.1 + 0.2
+    // − 0.3 = 5.55e-17) must not resurrect phantom "0.0000" rows.
     const showClosed =
         localStorage.getItem("showClosedPositions") === "true";
     const visibleGroups = showClosed
         ? groupRows
-        : groupRows.filter(({ txs }) =>
-              Math.abs(groupSortKeys(txs).netQty) > 1e-9);
+        : groupRows.filter((g) => Math.abs(g.net_qty) > 1e-9);
 
     if (visibleGroups.length === 0) {
         // Transactions exist (the early return above handled a truly
         // empty ledger) but every position is fully sold and hidden.
-        // Say exactly that and point at the switch's home — "No
-        // transactions yet" here would be a lie about WHY it's empty.
         setLedgerMessage(
             "No open positions — enable 'Show closed positions' in Preferences.");
         return;
     }
 
-    for (const { ticker, txs } of visibleGroups) {
+    for (const group of visibleGroups) {
+        const ticker = group.ticker;
         // Expanded state is consulted from the Set, not the DOM — a group
         // the user opened stays open across every poll rebuild.
         const open = expandedTickers.has(ticker);
-        const groupRow = buildGroupRow(ticker, txs);
+        const groupRow = buildGroupRow(group);
         groupRow.classList.toggle("open", open);
         ledgerBody.append(groupRow);
-        if (open) ledgerBody.append(buildTickerDetails(ticker, txs));
+        if (open) {
+            if (expandedDetails.has(ticker)) {
+                ledgerBody.append(buildTickerDetails(ticker, expandedDetails.get(ticker)));
+            } else if (detailErrors.has(ticker)) {
+                ledgerBody.append(buildDetailMessageRow(ticker, "Could not load transactions"));
+            } else {
+                ledgerBody.append(buildDetailMessageRow(ticker, "Loading transactions..."));
+                loadTickerDetails(ticker);
+            }
+        }
     }
 }
 
@@ -1108,13 +1424,21 @@ function renderLedger(transactions) {
 // (null — SELL-only Total Gain %, or an unquoted group's live cells) sort
 // LAST in both directions, so "—" never floats to the top of a gain sort.
 function sortGroupRows(groups) {
-    const entries = [...groups.entries()].map(([ticker, txs]) => ({
-        ticker,
-        txs,
-        key: groupSortKeys(txs),
+    // Accepts the normalized group array (a legacy ticker→rows Map still
+    // works for any stray caller).
+    const list = (groups instanceof Map)
+        ? [...groups.entries()].map(([ticker, txs]) => {
+            const { groups: derived } = groupsFromLegacyRows(txs);
+            return derived[0] || { ticker, net_qty: 0 };
+        })
+        : [...groups];
+    const entries = list.map((group) => ({
+        ticker: group.ticker,
+        group,
+        key: groupKeysFromGroup(group),
     }));
 
-    if (!ledgerSort) return entries;
+    if (!ledgerSort) return entries.map((e) => e.group);
 
     const sortKey = SORT_COLS[ledgerSort.col];
     const dir = ledgerSort.dir === "asc" ? 1 : -1;
@@ -1145,7 +1469,7 @@ function sortGroupRows(groups) {
         if (bNull) return -1; // b last
         return (av - bv) * dir;
     });
-    return entries;
+    return entries.map((e) => e.group);
 }
 
 // Expand/collapse on click: ONE delegated listener on the tbody, same
@@ -1178,9 +1502,17 @@ ledgerBody.addEventListener("click", (event) => {
     groupRow.classList.toggle("open", open);
 
     if (open) {
-        const txs = lastTransactions.filter((tx) => tx.ticker === ticker);
-        groupRow.after(buildTickerDetails(ticker, txs));
+        if (expandedDetails.has(ticker)) {
+            groupRow.after(buildTickerDetails(ticker, expandedDetails.get(ticker)));
+        } else {
+            // Collapse clears detailErrors (below), so an expand always
+            // (re)tries a load when nothing is cached yet.
+            groupRow.after(buildDetailMessageRow(ticker, "Loading transactions..."));
+            loadTickerDetails(ticker);
+        }
     } else {
+        // A failed detail load retries on the next expand.
+        detailErrors.delete(ticker);
         // Detail rows are contiguous under their own group. Walking siblings
         // avoids constructing a selector from a ticker's punctuation.
         while (groupRow.nextElementSibling?.classList.contains("tx-detail")) {
@@ -1209,7 +1541,7 @@ function applyLedgerSort(col) {
         ledgerSort = { col, dir: defaultDir };
     }
 
-    if (ledgerHasResult) renderLedger(lastTransactions);
+    if (ledgerHasResult) renderLedger();
     else renderSortIndicators();
 }
 ledgerHead.addEventListener("click", (event) => {
@@ -1276,7 +1608,7 @@ function moveLedgerColumn(sourceCol, targetCol, before) {
         localStorage.setItem("ledgerColOrder", JSON.stringify(ledgerColOrder));
     } catch { /* persistence unavailable — session-only order */ }
     paintLedgerColOrder();
-    if (ledgerHasResult) renderLedger(lastTransactions);
+    if (ledgerHasResult) renderLedger();
 }
 
 for (const th of ledgerHead.querySelectorAll("th")) {
@@ -1343,8 +1675,7 @@ ledgerBody.addEventListener("click", async (event) => {
     // is what keeps them alive.
     const editBtn = event.target.closest(".tx-action-btn.edit");
     if (editBtn) {
-        const tx = lastTransactions.find(
-            (t) => t.id === Number(editBtn.dataset.id));
+        const tx = findTxById(Number(editBtn.dataset.id));
         if (tx) enterEditMode(tx);
         return;
     }
@@ -1357,9 +1688,9 @@ ledgerBody.addEventListener("click", async (event) => {
     // of the exact quantity and price (prepareFullSale rechecks both).
     const sellBtn = event.target.closest(".ticker-sell-btn");
     if (sellBtn) {
-        const ticker = sellBtn.dataset.ticker;
-        const txs = lastTransactions.filter((t) => t.ticker === ticker);
-        prepareFullSale(ticker, txs);
+        if (ledgerSnapshotPending) return;
+        const group = findGroup(sellBtn.dataset.ticker);
+        if (group) prepareFullSale(group);
         return;
     }
 
@@ -1370,14 +1701,14 @@ ledgerBody.addEventListener("click", async (event) => {
     // data-id the group button doesn't carry.
     const deleteTickerBtn = event.target.closest(".ticker-delete-btn");
     if (deleteTickerBtn) {
+        if (ledgerSnapshotPending) return;
         const epoch = portfolioEpoch();
         const ticker = deleteTickerBtn.dataset.ticker;
-        // The confirmation's wording comes from the CACHED rows: how many
-        // facts this action would erase. The backend stays the real
-        // authority (0 matched → its 404), same division of labour as
-        // every other action here.
-        const txs = lastTransactions.filter((t) => t.ticker === ticker);
-        if (txs.length === 0) return;
+        // The confirmation's count comes from the summary group's tx_count.
+        // The backend stays the real authority (0 matched → its 404).
+        const group = findGroup(ticker);
+        if (!group || !(group.tx_count > 0)) return;
+        const txCount = group.tx_count;
 
         // THE GATE. showPrompt resolves null when the user cancels; any
         // other answer must equal the ticker after the same trim+upper
@@ -1386,7 +1717,7 @@ ledgerBody.addEventListener("click", async (event) => {
         // deliberate, conscious step that single-row deletes don't need.
         const typed = await showPrompt({
             title: `Delete ALL ${ticker} transactions?`,
-            message: `Type ${ticker} to confirm deleting ALL ${txs.length} ` +
+            message: `Type ${ticker} to confirm deleting ALL ${txCount} ` +
                      `${ticker} transactions. This cannot be undone.`,
             placeholder: ticker,
             confirmLabel: "Delete all",
@@ -1420,12 +1751,14 @@ ledgerBody.addEventListener("click", async (event) => {
             // it so a future ticker reuse starts collapsed (the Set
             // survives rebuilds, so a stale entry would linger).
             expandedTickers.delete(ticker);
+            expandedDetails.delete(ticker);
+            detailErrors.delete(ticker);
             // If the form was editing one of THIS ticker's transactions,
             // its target is gone — drop back to log mode rather than
             // submitting into a 404 (same rule as the row delete).
-            const editingTx = lastTransactions.find(
-                (t) => t.id === editingTxId);
+            const editingTx = findTxById(editingTxId);
             if (editingTx && editingTx.ticker === ticker) exitEditMode();
+            invalidateLedgerSnapshot();
             refreshLedgerViews();
         } catch (err) {
             if (epoch !== portfolioEpoch()) return;
@@ -1438,8 +1771,7 @@ ledgerBody.addEventListener("click", async (event) => {
     // --- Delete: confirm, DELETE, refresh. Not our click? Done.
     const deleteBtn = event.target.closest(".tx-action-btn.delete");
     if (!deleteBtn) return;
-    const tx = lastTransactions.find(
-        (t) => t.id === Number(deleteBtn.dataset.id));
+    const tx = findTxById(Number(deleteBtn.dataset.id));
     if (!tx) return;
     const epoch = portfolioEpoch();
 
@@ -1471,6 +1803,7 @@ ledgerBody.addEventListener("click", async (event) => {
         // If THIS row was open in the form, its edit target is gone —
         // drop back to log mode rather than submitting into a 404.
         if (editingTxId === tx.id) exitEditMode();
+        invalidateLedgerSnapshot();
         refreshLedgerViews();
     } catch (err) {
         if (epoch !== portfolioEpoch()) return;
@@ -1509,38 +1842,72 @@ function markLedgerUnavailable() {
 async function refreshLedger() {
     if (!currentPortfolioId()) return;
     const epoch = portfolioEpoch();
+    const portfolioId = currentPortfolioId();
     const currency = ledgerCurrencyParam();
+    const includeClosed = showClosedPositionsPref();
     const requestId = ++ledgerRequestId;
     const isCurrent = () => epoch === portfolioEpoch()
         && requestId === ledgerRequestId && currency === ledgerCurrencyParam();
     try {
         const response = await fetch(
-            `/api/transactions${portfolioQuery()}&${currency}`
+            `/api/transactions${portfolioQuery()}&${currency}` +
+            `&view=summary&include_closed=${includeClosed ? 1 : 0}`
         );
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const transactions = await response.json();
+        const data = await response.json();
         if (!isCurrent()) return;
-        if (!Array.isArray(transactions)) throw new Error("Invalid ledger response");
+        const normalized = normalizeLedgerPayload(data);
         // Paint from the FULL payload before renderLedger's early returns:
         // zero transactions, SELL-only, and hidden-closed-position states
         // still need the right date, and closed buys still count.
-        paintLatestBuy(latestBuyDate(transactions));
-        lastTransactions = transactions; // cache for action-click lookups
+        paintLatestBuy(normalized.latest_buy_date);
+        lastGroups = normalized.groups;
+        lastTotalTransactions = normalized.total_transactions;
+        const transactions = Array.isArray(data) ? data : [];
+        lastTransactions = transactions;
         ledgerStale = false; // fresh quotes — live cells and Sell may return
+        if (normalized.embeddedDetails) {
+            // Legacy array: details ride along, so no per-ticker fetch.
+            expandedDetails.clear();
+            for (const [t, rows] of normalized.embeddedDetails) {
+                expandedDetails.set(t, rows);
+            }
+        } else {
+            // Summary payload: expanded groups auto-refresh their details.
+            expandedDetails.clear();
+        }
+        detailErrors.clear();
+        ledgerSnapshotPending = false;
+        clearStaleVisual(ledgerCardEl());
         ledgerHasResult = true;
-        renderLedger(transactions);
+        liveLedgerForSnapshot = (currency === "currency=CAD") ? {
+            epoch, portfolioId, includeClosed,
+            latest_buy_date: normalized.latest_buy_date,
+            total_transactions: normalized.total_transactions,
+            groups: normalized.groups,
+        } : null;
+        renderLedger();
         perfMark("ledger:rows");
-        window.telemetrySection?.("ledger_rows", transactions.length ? "ready" : "empty");
+        window.telemetrySection?.("ledger_rows",
+            lastTotalTransactions ? "ready" : "empty");
+        persistLedgerSnapshot();
     } catch (err) {
         if (!isCurrent()) return;
         window.telemetrySection?.("ledger_rows", "failed");
         console.error("ledger refresh failed:", err);
-        if (ledgerBody.querySelector(".ledger-group")) {
+        if (ledgerSnapshotPending) {
+            // Cached numbers were on screen: switch them to dashes.
+            ledgerSnapshotPending = false;
+            clearStaleVisual(ledgerCardEl());
+            markLedgerUnavailable();
+        } else if (ledgerBody.querySelector(".ledger-group")) {
             markLedgerUnavailable();
         } else {
             // We never got rows at all — can't know if the ledger is empty
             // or unreachable, so say exactly that.
             lastTransactions = [];
+            lastGroups = [];
+            lastTotalTransactions = 0;
             ledgerHasResult = false;
             paintLatestBuy(null);
             setLedgerMessage("Ledger unavailable");
@@ -1555,8 +1922,15 @@ usdNativeToggle.addEventListener("change", () => {
     // Do not show or expand the previous currency's payload under the new
     // setting. Expanded ticker selection survives until the new data arrives.
     lastTransactions = [];
+    lastGroups = [];
+    lastTotalTransactions = 0;
+    expandedDetails.clear();
+    detailErrors.clear();
+    liveLedgerForSnapshot = null;
+    ledgerSnapshotPending = false;
     ledgerHasResult = false;
     ledgerStale = false;
+    clearStaleVisual(ledgerCardEl());
     paintLatestBuy(null);
     setLedgerMessage("Loading ledger...");
     refreshLedger();
@@ -1654,6 +2028,7 @@ txForm.addEventListener("submit", async (event) => {
         // today-default date in one place), then pull the truth
         // immediately rather than waiting for the next poll.
         exitEditMode();
+        invalidateLedgerSnapshot();
         refreshLedgerViews();
     } catch (err) {
         console.error("save transaction failed:", err);
@@ -2044,6 +2419,7 @@ importCommitBtn.addEventListener("click", async () => {
         invalidateImportPreview(false);
         // Pull the truth immediately rather than waiting for the next poll
         // (same rule as the log form's submit handler).
+        invalidateLedgerSnapshot();
         refreshLedgerViews();
     } catch (err) {
         if (!commitRequestIsCurrent(epoch)) return;
@@ -2074,13 +2450,13 @@ if (hideLedgerToggle) {
         hideLedgerToggle.setAttribute("aria-pressed", String(!hidden));
         localStorage.setItem("hideLedger", !hidden);
         // Re-render the ledger with current data to apply/remove masks.
-        // Only when data exists: a failed ledger fetch leaves
-        // lastTransactions empty, and re-rendering would overwrite the
-        // honest "Ledger unavailable" message with "No transactions yet"
-        // — a lie about WHY the table is empty. Either state self-
-        // corrects on the next poll.
-        if (lastTransactions.length) {
-            renderLedger(lastTransactions);
+        // Only when data exists (live or snapshot-pending): a failed
+        // ledger fetch leaves nothing cached, and re-rendering would
+        // overwrite the honest "Ledger unavailable" message with
+        // "No transactions yet". Either state self-corrects on the
+        // next poll.
+        if (ledgerHasResult) {
+            renderLedger();
         }
     });
 }
@@ -2127,6 +2503,10 @@ function toggleClosedSales() {
     closedSalesToggle.setAttribute(
         "aria-expanded", String(!closedSalesWrap.hidden));
     renderClosedSalesBody();
+    if (open && lastClosedSales && lastClosedSales.names_included === false) {
+        // Rows are already visible (names as "—"); upgrade in background.
+        refreshClosedSales({ includeNames: true, keepVisible: true });
+    }
 }
 closedSalesToggle.addEventListener("click", () => toggleClosedSales());
 closedSalesToggle.addEventListener("keydown", (event) => {
@@ -2298,19 +2678,29 @@ function refreshLedgerViews() {
     refreshClosedSales();
 }
 
-async function refreshClosedSales() {
+async function refreshClosedSales(options = {}) {
     if (!currentPortfolioId()) return;
     const epoch = portfolioEpoch();
+    const portfolioId = currentPortfolioId();
     const requestId = ++closedSalesRequestId;
     const isCurrent = () => epoch === portfolioEpoch()
         && requestId === closedSalesRequestId;
-    // While a read is pending, expanding the table cannot reveal an older
-    // payload. The header retains its last result until success or failure.
-    lastClosedSales = null;
-    closedSalesState = "loading";
-    renderClosedSalesBody();
+    // Collapsed fetches skip Yahoo name lookups; open ones include them.
+    // A background upgrade (keepVisible) never wipes the rows on screen.
+    const includeNames = options.includeNames !== undefined
+        ? options.includeNames : !closedSalesWrap.hidden;
+    const keepVisible = !!options.keepVisible;
+    if (!keepVisible) {
+        // While a read is pending, expanding the table cannot reveal an
+        // older payload. The header retains its last result until settled.
+        lastClosedSales = null;
+        closedSalesState = "loading";
+        renderClosedSalesBody();
+    }
     try {
-        const response = await fetch(`/api/portfolio/realized${portfolioQuery()}`);
+        const response = await fetch(
+            `/api/portfolio/realized${portfolioQuery()}` +
+            `&include_names=${includeNames ? 1 : 0}`);
         // fetch does NOT throw on 4xx/5xx — only on network failure.
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
@@ -2319,12 +2709,26 @@ async function refreshClosedSales() {
             !(data.total_realized === null || Number.isFinite(data.total_realized))) {
             throw new Error("Invalid closed sales response");
         }
+        // Settled (success): clear any snapshot-pending stale total.
+        clearStaleVisual(closedSalesTotalEl());
         renderClosedSales(data);
         perfMark("ledger:closed");
+        liveRealizedForSnapshot = {
+            epoch, portfolioId, total_realized: data.total_realized,
+        };
+        persistLedgerSnapshot();
+        // Expanded while this names-less reply was in flight (or it was a
+        // collapsed fetch): upgrade once, keeping the rows visible.
+        if (!includeNames && !closedSalesWrap.hidden &&
+            data.names_included === false) {
+            refreshClosedSales({ includeNames: true, keepVisible: true });
+        }
     } catch (err) {
         if (!isCurrent()) return;
+        // Settled (failure): clear any snapshot-pending stale total too.
+        clearStaleVisual(closedSalesTotalEl());
         console.error("closed sales refresh failed:", err);
-        resetClosedSales("unavailable");
+        if (!keepVisible) resetClosedSales("unavailable");
     }
 }
 
@@ -2345,15 +2749,27 @@ portfolioReady.then(() => {
         resetClosedSales("unavailable");
         return;
     }
+    if (!tryPaintLedgerSnapshot()) setLedgerMessage("Loading ledger...");
     refreshLedger();
     refreshClosedSales();
 });
 function resetPortfolioViews(hasPortfolio) {
     exitEditMode();
     expandedTickers.clear();
+    expandedDetails.clear();
+    detailErrors.clear();
+    detailLoading.clear();
     lastTransactions = [];
+    lastGroups = [];
+    lastTotalTransactions = 0;
+    liveLedgerForSnapshot = null;
+    liveRealizedForSnapshot = null;
+    snapshotPaintedKey = null;
+    ledgerSnapshotPending = false;
     ledgerHasResult = false;
     ledgerStale = false;
+    clearStaleVisual(ledgerCardEl());
+    clearStaleVisual(closedSalesTotalEl());
     ++ledgerRequestId;
     ++closedSalesRequestId;
     invalidateImportPreview(false);
@@ -2365,7 +2781,10 @@ function resetPortfolioViews(hasPortfolio) {
 document.addEventListener("portfoliochange", () => {
     const hasPortfolio = !!currentPortfolioId();
     resetPortfolioViews(hasPortfolio);
-    if (hasPortfolio) refreshLedgerViews();
+    if (hasPortfolio) {
+        tryPaintLedgerSnapshot();
+        refreshLedgerViews();
+    }
 });
 // A successful empty portfolio list has no selected id. Clear old scoped
 // facts immediately, including when no portfoliochange event was emitted.

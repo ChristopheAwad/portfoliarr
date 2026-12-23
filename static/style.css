@@ -1303,6 +1303,17 @@ a.logo { text-decoration: none; color: var(--text-primary); }
     color: var(--text-secondary);
 }
 
+/* Ledger snapshot first-paint: same muted treatment on the ledger card
+   and the Closed sales "Realized to date" figure while live data is
+   pending. Opacity + theme-token ink only — no box, font, or spacing
+   change, so cached numbers never shift layout when live values land.
+   --text-secondary is redefined under .dark, so both themes mute. */
+.ledger-card.portfolio-stale,
+.closed-sales-total.portfolio-stale {
+    opacity: 0.72;
+    color: var(--text-secondary);
+}
+
 /* The cost-basis caption under the hero's big number — the brief's
    summary strip, fourth fact. Quiet by design: it's the reference the
    gains are measured against, not a headline. The value span inside

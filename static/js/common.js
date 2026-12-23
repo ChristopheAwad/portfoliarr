@@ -39,8 +39,10 @@ const REFRESH_MS = 60000;
 // call perfMark() unconditionally.
 window.perfMark = window.perfMark || function () {};
 
-// Summary snapshots (main.js paints header totals from these before the
-// live summary lands). Keys are `portfoliarr_summary_v1:<userId>:<pid>`.
+// Summary + ledger snapshots (main.js/ledger.js paint cached numbers from
+// these before live data lands). Keys are `portfoliarr_summary_v1:<userId>:<pid>`
+// and `portfoliarr_ledger_v1:<userId>:<pid>`; both prefixes share the
+// clear/remove/prune lifecycle below (401 hook, logout, delete, boot prune).
 const nativeFetch = window.fetch.bind(window);
 window.fetch = async (...args) => {
     // perf.js (loaded before this file) times every request here; the
@@ -72,30 +74,34 @@ let portfolioRecoveryPending = null;
 let latestPortfolioListPromise = null;
 let finishPortfolioStartup = null;
 
-// Summary snapshots (main.js paints header totals from these before the
-// live summary lands). Keys are `portfoliarr_summary_v1:<userId>:<pid>`.
-// Function declarations hoist, so the 401 fetch hook above can call
-// clearPortfolioSummarySnapshots() at runtime.
+// Summary + ledger snapshots (main.js paints header totals from these
+// before the live summary lands; ledger.js paints group numbers from the
+// ledger snapshot). Function declarations hoist, so the 401 fetch hook
+// above can call clearPortfolioSummarySnapshots() at runtime.
 const SUMMARY_SNAPSHOT_PREFIX = "portfoliarr_summary_v1:";
+const LEDGER_SNAPSHOT_PREFIX = "portfoliarr_ledger_v1:";
+const SNAPSHOT_PREFIXES = [SUMMARY_SNAPSHOT_PREFIX, LEDGER_SNAPSHOT_PREFIX];
 function getCurrentUserId() {
     try {
         const value = document.body?.dataset?.userId;
         return value ? String(value) : null;
     } catch { return null; }
 }
-function summarySnapshotKeys() {
+function snapshotKeys() {
     const keys = [];
     try {
         const storage = localStorage;
         if (!storage) return keys;
+        const matches = (key) => SNAPSHOT_PREFIXES.some(
+            (prefix) => key.startsWith(prefix));
         if (typeof storage.key === "function" && typeof storage.length === "number") {
             for (let i = 0; i < storage.length; i++) {
                 const key = storage.key(i);
-                if (key && key.startsWith(SUMMARY_SNAPSHOT_PREFIX)) keys.push(key);
+                if (key && matches(key)) keys.push(key);
             }
         } else {
             for (const key of Object.keys(storage)) {
-                if (key.startsWith(SUMMARY_SNAPSHOT_PREFIX)) keys.push(key);
+                if (matches(key)) keys.push(key);
             }
         }
     } catch { /* storage unavailable — no snapshots to manage */ }
@@ -107,19 +113,24 @@ function removeSummarySnapshotKey(key) {
     } catch { /* best-effort cleanup */ }
 }
 function clearPortfolioSummarySnapshots() {
-    for (const key of summarySnapshotKeys()) removeSummarySnapshotKey(key);
+    for (const key of snapshotKeys()) removeSummarySnapshotKey(key);
 }
 function removePortfolioSummarySnapshot(userId, portfolioId) {
     if (!userId || !portfolioId) return;
-    removeSummarySnapshotKey(`${SUMMARY_SNAPSHOT_PREFIX}${userId}:${portfolioId}`);
+    for (const prefix of SNAPSHOT_PREFIXES) {
+        removeSummarySnapshotKey(`${prefix}${userId}:${portfolioId}`);
+    }
 }
 function prunePortfolioSummarySnapshots(userId, validPortfolioIds) {
     if (!userId || !Array.isArray(validPortfolioIds)) return;
     const valid = new Set(validPortfolioIds.map((id) => String(id)));
-    const prefix = `${SUMMARY_SNAPSHOT_PREFIX}${userId}:`;
-    for (const key of summarySnapshotKeys()) {
-        if (!key.startsWith(prefix)) continue;
-        if (!valid.has(key.slice(prefix.length))) removeSummarySnapshotKey(key);
+    for (const key of snapshotKeys()) {
+        for (const prefix of SNAPSHOT_PREFIXES) {
+            const userPrefix = `${prefix}${userId}:`;
+            if (!key.startsWith(userPrefix)) continue;
+            if (!valid.has(key.slice(userPrefix.length))) removeSummarySnapshotKey(key);
+            break;
+        }
     }
 }
 if (typeof window !== "undefined") {
@@ -127,6 +138,8 @@ if (typeof window !== "undefined") {
     window.clearPortfolioSummarySnapshots = clearPortfolioSummarySnapshots;
     window.removePortfolioSummarySnapshot = removePortfolioSummarySnapshot;
     window.prunePortfolioSummarySnapshots = prunePortfolioSummarySnapshots;
+    window.LEDGER_SNAPSHOT_PREFIX = LEDGER_SNAPSHOT_PREFIX;
+    window.SUMMARY_SNAPSHOT_PREFIX = SUMMARY_SNAPSHOT_PREFIX;
 }
 
 function currentPortfolioId() { return activePortfolioId; }
@@ -173,8 +186,8 @@ function setPortfolioLoadStatus(message) {
 }
 
 // Publish a validated portfolio list (from the network or the embedded
-// boot script) into shared state and prune summary snapshots for portfolios
-// that no longer exist. Returns the selected portfolio id.
+// boot script) into shared state and prune summary + ledger snapshots for
+// portfolios that no longer exist. Returns the selected portfolio id.
 function publishPortfolioList(list) {
     const recovering = portfolioStartupFailed && activePortfolioId === null;
     knownPortfolios = list;
@@ -3502,7 +3515,7 @@ function setupTimeframeChart(
     if (!profileBtn || !dropdown) return;
 
     // Log out (the POST form in the dropdown): drop this browser's summary
-    // snapshots before the session ends.
+    // and ledger snapshots before the session ends.
     const logoutForm = typeof dropdown.querySelector === "function"
         ? dropdown.querySelector("form") : null;
     logoutForm?.addEventListener("submit", () => {

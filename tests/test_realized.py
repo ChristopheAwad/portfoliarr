@@ -485,7 +485,7 @@ def test_row_json_contract_keys(client, fake_names):
     seed(date="2026-08-05", price=120.0, qty=10, tx_type="SELL")
 
     payload = get_payload(client)
-    assert set(payload.keys()) == {"currency", "total_realized", "rows"}
+    assert set(payload.keys()) == {"currency", "total_realized", "rows", "names_included"}
     assert set(payload["rows"][0].keys()) == {
         "id", "ticker", "name", "transaction_date", "qty", "currency",
         "price", "avg_cost", "avg_cost_fx", "realized", "realized_pct",

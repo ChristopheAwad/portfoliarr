@@ -818,6 +818,23 @@ honest CAD conversion, show `—` with the count instead of a partial total.
 
 ---
 
+### 69. Ledger Page Load Performance
+Improve cold-load and perceived load speed on `/ledger` with four coordinated
+changes: skip live Yahoo quote and FX lookups for hidden closed positions
+(`include_closed=0`), serve compact group summaries (`view=summary`) with lazy
+per-ticker detail row fetches (`GET /api/transactions/ticker/<symbol>`), skip
+Yahoo company-name lookups on `/api/portfolio/realized` while Closed sales is
+collapsed (`include_names=0`) with background name upgrade on expand, and add
+a privacy-respecting `localStorage` snapshot (`portfoliarr_ledger_v1:*`) for
+instant first paint with full 401/logout/delete/prune cleanup.
+
+**Effort:** 1–2 days
+**Files:** `app.py`, `static/js/common.js`, `static/js/ledger.js`, `static/style.css`, `tests/test_ledger_perf_backend.py`, `tests/test_ledger_snapshot_lifecycle.py`, `tests/test_ledger_perf_frontend.py`
+**Depends on:** #64 (shipped)
+**Status:** in progress
+
+---
+
 ### 9. Dashboard Period Return Readout
 Add a quiet, period-aware return directly above the dashboard chart while
 keeping the header's live `Today` and cost-based `Total` facts unchanged. Use
@@ -1078,6 +1095,7 @@ Tier 2.5:
   66. Latest Buy Date on the Ledger ──── independent
   67. WS Import Format ───────────────── depends on #31 (shipped)
   68. Import Preview Financial Summary ── depends on #31 (shipped)
+  69. Ledger Page Load Performance ───── depends on #64 (shipped)
 
 Tier 3 (all independent):
   11. Search Caching ──────────────────┐
@@ -1148,6 +1166,7 @@ For maximum compounding value:
 66. **Latest Buy Date on the Ledger** → the newest recorded buy across the active portfolio, shown quietly above the table
 67. **WS Import Format** → paste Wealthsimple sentences; the resolver maps the bare ticker to one Yahoo listing from the fund name
 68. **Import Preview Financial Summary** → the preview shows the CAD cost basis the valid rows add before anything is imported
+69. **Ledger Page Load Performance** → skip closed-position quotes, serve compact summaries with lazy ticker details, skip collapsed closed-sales names, and paint a cached snapshot immediately
 47. **Database Backup and Restore** → a copy of the whole ledger you can put back
 11. **Search Caching** → resilience
 12. **Stats Caching** → performance
