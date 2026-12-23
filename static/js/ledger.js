@@ -513,6 +513,13 @@ function tryPaintLedgerSnapshot() {
         !Array.isArray(snapshot.groups) || snapshot.groups.length > 200 ||
         !Number.isInteger(snapshot.total_transactions) ||
         snapshot.total_transactions < 0) return false;
+    if (snapshot.latest_buy_date !== null &&
+        snapshot.latest_buy_date !== undefined &&
+        typeof snapshot.latest_buy_date !== "string") return false;
+    if (snapshot.has_realized === true &&
+        snapshot.total_realized !== null &&
+        snapshot.total_realized !== undefined &&
+        !Number.isFinite(snapshot.total_realized)) return false;
     let groups;
     try { groups = snapshot.groups.map(normalizeSummaryGroup); }
     catch { return false; }
@@ -1299,8 +1306,9 @@ function buildDetailMessageRow(ticker, text) {
 // expanded under the CURRENT epoch/currency, re-render so the fresh
 // render path starts the load it actually wants.
 function retryDetailIfWanted(ticker, epoch) {
-    if (epoch === portfolioEpoch() && expandedTickers.has(ticker) &&
-        !expandedDetails.has(ticker) && !detailErrors.has(ticker)) {
+    if (ledgerHasResult && epoch === portfolioEpoch() &&
+        expandedTickers.has(ticker) && !expandedDetails.has(ticker) &&
+        !detailErrors.has(ticker)) {
         renderLedger();
     }
 }
@@ -1919,7 +1927,6 @@ usdNativeToggle.addEventListener("change", () => {
     expandedDetails.clear();
     detailErrors.clear();
     liveLedgerForSnapshot = null;
-    liveRealizedForSnapshot = null;
     ledgerSnapshotPending = false;
     ledgerHasResult = false;
     ledgerStale = false;
@@ -2757,6 +2764,7 @@ function resetPortfolioViews(hasPortfolio) {
     lastTotalTransactions = 0;
     liveLedgerForSnapshot = null;
     liveRealizedForSnapshot = null;
+    snapshotPaintedKey = null;
     ledgerSnapshotPending = false;
     ledgerHasResult = false;
     ledgerStale = false;
