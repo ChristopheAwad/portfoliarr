@@ -113,19 +113,19 @@ def test_group_sell_keyed_on_its_own_quote(js):
     computed inside buildGroupRow from that group's own priceNow — never
     from a shared/global quote state."""
     block = function_block(js, "buildGroupRow")
-    assert "const priceNow = txs[0].price_now" in block, (
-        "eligibility must read THIS group's first-row quote"
+    assert "const priceNow = group.price_now" in block, (
+        "eligibility must read THIS group's quote"
     )
     assert "Number.isFinite(priceNow)" in block
 
 
 def test_group_sell_reuses_group_net_quantity(js):
     """The row's displayed quantity and its Sell eligibility must come from
-    the SAME groupSortKeys net quantity — no second arithmetic path."""
+    the SAME groupKeysFromGroup net quantity — no second arithmetic path."""
     block = function_block(js, "buildGroupRow")
-    assert block.count("const { netQty, avgCost } = groupSortKeys(txs);") == 1, (
+    assert block.count("const { netQty, avgCost } = groupKeysFromGroup(group);") == 1, (
         "the group's exact net quantity (and average price) must be read "
-        "exactly once from groupSortKeys"
+        "exactly once from groupKeysFromGroup"
     )
     assert re.search(r"netQty > 1e-9", block), (
         "Sell eligibility must reuse that same netQty value"
@@ -194,18 +194,18 @@ def test_prepare_helper_scrolls_form_into_view(js):
 
 def test_delegated_listener_handles_sell(js):
     """The actions listener must detect .ticker-sell-btn, look the ticker's
-    fresh cached rows up by id-equivalent identity, prepare the form, and
+    fresh cached summary group up by ticker identity, prepare the form, and
     return before any delete branch can swallow the click."""
     pattern = re.compile(
         r'event\.target\.closest\("\.ticker-sell-btn"\)'
-        r"[\s\S]{0,400}?prepareFullSale\(ticker, txs\)"
+        r"[\s\S]{0,400}?prepareFullSale\(group\)"
         r"[\s\S]{0,80}?return;",
     )
     assert pattern.search(js), (
         "the delegated actions listener must wire .ticker-sell-btn to "
         "prepareFullSale and return"
     )
-    sell_idx = js.index("prepareFullSale(ticker, txs)")
+    sell_idx = js.index("prepareFullSale(group)")
     delete_idx = js.index('event.target.closest(".ticker-delete-btn")')
     assert sell_idx < delete_idx, (
         "the Sell branch must run before the bulk delete branch"

@@ -108,9 +108,9 @@ def test_group_average_price_does_not_require_live_quote(js):
 
 def test_group_average_price_does_not_replace_quick_sell_price(js):
     """Quick Sell still prefills the exact NATIVE live quote
-    (txs[0].price_now), never the displayed average cost."""
+    (group.price_now), never the displayed average cost."""
     block = function_block(js, "buildGroupRow")
-    assert "const priceNow = txs[0].price_now" in block, (
+    assert "const priceNow = group.price_now" in block, (
         "quick-sell eligibility must stay keyed on the live native quote"
     )
     prep = function_block(js, "prepareFullSale")

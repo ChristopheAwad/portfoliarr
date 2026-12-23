@@ -3476,6 +3476,11 @@ def portfolio_realized():
             realized_pct     realized ÷ basis × 100; null when basis ≤ 0
             degraded         null, or a human-readable reason
     """
+    include_names, _err = _parse_bool_param(
+        request.args.get("include_names"), "include_names")
+    if _err is not None:
+        return _err
+
     transactions = db.get_transactions(g.portfolio_id)
     transactions.reverse()  # the replay runs oldest-first
 
@@ -3671,7 +3676,7 @@ def portfolio_realized():
     # one pass afterwards, keeping row order and the null fallback.
     sold_tickers = sorted({row["ticker"] for row in rows})
     names = {}
-    if sold_tickers:
+    if sold_tickers and include_names:
 
         def fetch_name(ticker):
             try:
@@ -3692,6 +3697,7 @@ def portfolio_realized():
 
     return jsonify({
         "currency": "CAD",
+        "names_included": include_names,
         "total_realized": (
             None if total_uncertain
             or any(row["degraded"] for row in rows)
@@ -4991,65 +4997,116 @@ def log_transaction():
     }), 201
 
 
-@app.route("/api/transactions")
-def list_transactions():
-    """Return every transaction, newest first: facts + display math.
+def _parse_bool_param(raw, param_name):
+    """Parse a 0/1/true/false query param (default True when absent).
 
-    Each row's stored facts (date, price, qty, currency, fx_rate, type)
-    come straight from the DB and NEVER change shape — the edit form
-    prefills from them, so a converted number here could never be allowed
-    to flow back into a PUT. On top, this route attaches the display
-    numbers the ledger UI needs — computed HERE, per request. This is the
-    facts-only rule working as designed: the numbers exist for exactly
-    one response, then vanish. Nothing stale is ever persisted.
+    Returns (value, None) or (None, error_response)."""
+    if raw is None:
+        return True, None
+    value = raw.strip().lower()
+    if value in ("1", "true"):
+        return True, None
+    if value in ("0", "false"):
+        return False, None
+    return None, (jsonify({
+        "error": f"{param_name} must be one of: 0, 1, true, false"}), 400)
 
-    DISPLAY CURRENCY (?currency=): "CAD" (the default) or "NATIVE" —
-    this param is what the dashboard's "Show USD in USD" toggle flips.
-    The dashboard's totals (summary, chart) are ALWAYS CAD; this is the
-    only endpoint the toggle touches. The reply's display contract:
-        display_currency  the currency the DISPLAY fields are in — "CAD"
-                          when this row was converted, the stored code
-                          otherwise (so an unconvertible row never lies)
-        price_display     the price in display_currency — for a converted
-                          USD row, price × its STORED fx_rate (a frozen
-                          past fact, never the live rate)
-        value/total_gain/day_gain (+ pcts) — the live math, in
-                          display_currency
 
-    THE TWO-RATE CONTRACT in CAD mode (why one row has two rates):
-        price_display & cost side  → the row's STORED fx_rate (what the
-                                     trade cost in CAD back then)
-        value & day_gain side      → the LIVE rate (what a sell brings
-                                     in TODAY)
-        total_gain                 = CAD value − CAD cost, so its %
-                                     includes currency movement — the
-                                     honest CAD return for a Canadian.
-    A row converts only when it CAN: a USD row needs its stored rate
-    (or, for legacy NULL rows, the live rate) AND — when quoted — a live
-    rate for the value side. Anything unconvertible displays native;
-    nothing is ever faked with a 1:1 rate.
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-    Why decorate server-side? The ledger can hold tickers the user never
-    added to the watchlist, so the browser has no other way to price them —
-    and this keeps main.js a pure renderer (numbers in, text out), matching
-    the architecture rule in AGENTS.md.
-    """
-    transactions = db.get_transactions(g.portfolio_id)
 
-    # Validate the display-currency key BEFORE doing any work — the same
-    # contract as the chart's ?period= (a named 400 listing the options).
-    display = request.args.get("currency", "CAD").strip().upper()
-    if display not in ("CAD", "NATIVE"):
-        return jsonify({"error": "currency must be one of: CAD, NATIVE"}), 400
+def _strict_iso_date(value):
+    """Return value only when it is a strict YYYY-MM-DD real-calendar
+    date with year 1000-9999; otherwise None."""
+    if not isinstance(value, str) or not _STRICT_ISO_DATE_RE.match(value):
+        return None
+    if int(value[:4]) < 1000:
+        return None
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return None
+    return value
 
+
+def _net_qty_by_ticker(transactions):
+    """Signed quantity per ticker (BUY +, SELL -), first-seen order."""
+    net = {}
+    for tx in transactions:
+        signed = tx["qty"] if tx["transaction_type"] == "BUY" else -tx["qty"]
+        net[tx["ticker"]] = net.get(tx["ticker"], 0) + signed
+    return net
+
+
+def _build_summary_payload(transactions, display, quotes, include_closed):
+    """Compact per-ticker summary from decorated rows (view=summary)."""
+    total_transactions = len(transactions)
+    latest_buy_date = None
+    for tx in transactions:
+        if tx["transaction_type"] != "BUY":
+            continue
+        valid = _strict_iso_date(tx["transaction_date"])
+        if valid is not None and (latest_buy_date is None
+                                  or valid > latest_buy_date):
+            latest_buy_date = valid
+
+    groups = {}
+    for tx in transactions:
+        groups.setdefault(tx["ticker"], []).append(tx)
+
+    net_by_ticker = _net_qty_by_ticker(transactions)
+    summary_groups = []
+    for ticker, rows in groups.items():
+        if not include_closed and abs(net_by_ticker[ticker]) <= FLAT_QTY_TOL:
+            continue
+        quote = quotes.get(ticker)
+        quoted = quote is not None
+        first = rows[0]
+        summary_groups.append({
+            "ticker": ticker,
+            "tx_count": len(rows),
+            "net_qty": net_by_ticker[ticker],
+            "currency": quote["currency"] if quoted else first["currency"],
+            "display_currency": first.get("display_currency",
+                                          first["currency"]),
+            "avg_cost": first.get("group_avg_cost"),
+            "quoted": quoted,
+            "price_now": quote["price"] if quoted else None,
+            "value": first.get("group_value") if quoted else None,
+            "cost_basis": first.get("group_cost_basis") if quoted else None,
+            "total_gain": first.get("group_total_gain") if quoted else None,
+            "total_gain_pct": (first.get("group_total_gain_pct")
+                               if quoted else None),
+            "day_gain": first.get("group_day_gain") if quoted else None,
+            "day_gain_pct": (first.get("group_day_gain_pct")
+                             if quoted else None),
+        })
+
+    return {
+        "currency": display,
+        "latest_buy_date": latest_buy_date,
+        "total_transactions": total_transactions,
+        "groups": summary_groups,
+    }
+
+
+def _decorate_transactions(transactions, display, quote_symbols):
+    """Decorate transaction rows in place (price_display, live math,
+    group aggregates); return the per-ticker quotes dict.
+    quote_symbols lists the tickers to fetch a live quote for;
+    every other ticker is treated as unquoted (facts only).
+    Shared by list_transactions and list_ticker_transactions so
+    both routes share one decoration implementation."""
     # One quote per UNIQUE ticker — the same dedup as before (30 trades in
     # one ticker pay for exactly one quote), but fetched in parallel.
+    _quote_set = set(quote_symbols)
     unique_symbols = []
     seen = set()
     for tx in transactions:
-        if tx["ticker"] not in seen:
-            seen.add(tx["ticker"])
-            unique_symbols.append(tx["ticker"])
+        _ticker = tx["ticker"]
+        if _ticker in _quote_set and _ticker not in seen:
+            seen.add(_ticker)
+            unique_symbols.append(_ticker)
 
     def fetch_tx_quote(symbol):
         try:
@@ -5060,10 +5117,11 @@ def list_transactions():
             # None marks "couldn't quote" — its rows stay facts-only.
             return symbol, None, type(exc).__name__
 
-    quotes = {}
+    quotes = {tx["ticker"]: None for tx in transactions}
     quote_failures = []
     _fx_needed_tx = display == "CAD" and any(
-        tx["currency"] == "USD" for tx in transactions)
+        tx["currency"] == "USD" and tx["ticker"] in _quote_set
+        for tx in transactions)
     live_rate = None
     _fx_error_tx = None
     _fx_prefetched_tx = False
@@ -5351,6 +5409,82 @@ def list_transactions():
             # independent, identical to the per-row day_gain_pct.
             tx["group_day_gain_pct"] = quote["change_pct"]
 
+    return quotes
+
+
+@app.route("/api/transactions")
+def list_transactions():
+    """Return every transaction, newest first: facts + display math.
+
+    Each row's stored facts (date, price, qty, currency, fx_rate, type)
+    come straight from the DB and NEVER change shape — the edit form
+    prefills from them, so a converted number here could never be allowed
+    to flow back into a PUT. On top, this route attaches the display
+    numbers the ledger UI needs — computed HERE, per request. This is the
+    facts-only rule working as designed: the numbers exist for exactly
+    one response, then vanish. Nothing stale is ever persisted.
+
+    DISPLAY CURRENCY (?currency=): "CAD" (the default) or "NATIVE" —
+    this param is what the dashboard's "Show USD in USD" toggle flips.
+    The dashboard's totals (summary, chart) are ALWAYS CAD; this is the
+    only endpoint the toggle touches. The reply's display contract:
+        display_currency  the currency the DISPLAY fields are in — "CAD"
+                          when this row was converted, the stored code
+                          otherwise (so an unconvertible row never lies)
+        price_display     the price in display_currency — for a converted
+                          USD row, price × its STORED fx_rate (a frozen
+                          past fact, never the live rate)
+        value/total_gain/day_gain (+ pcts) — the live math, in
+                          display_currency
+
+    THE TWO-RATE CONTRACT in CAD mode (why one row has two rates):
+        price_display & cost side  → the row's STORED fx_rate (what the
+                                     trade cost in CAD back then)
+        value & day_gain side      → the LIVE rate (what a sell brings
+                                     in TODAY)
+        total_gain                 = CAD value − CAD cost, so its %
+                                     includes currency movement — the
+                                     honest CAD return for a Canadian.
+    A row converts only when it CAN: a USD row needs its stored rate
+    (or, for legacy NULL rows, the live rate) AND — when quoted — a live
+    rate for the value side. Anything unconvertible displays native;
+    nothing is ever faked with a 1:1 rate.
+
+    Why decorate server-side? The ledger can hold tickers the user never
+    added to the watchlist, so the browser has no other way to price them —
+    and this keeps main.js a pure renderer (numbers in, text out), matching
+    the architecture rule in AGENTS.md.
+    """
+    transactions = db.get_transactions(g.portfolio_id)
+
+    # Validate the display-currency key BEFORE doing any work — the same
+    # contract as the chart's ?period= (a named 400 listing the options).
+    display = request.args.get("currency", "CAD").strip().upper()
+    if display not in ("CAD", "NATIVE"):
+        return jsonify({"error": "currency must be one of: CAD, NATIVE"}), 400
+
+    include_closed, _err = _parse_bool_param(
+        request.args.get("include_closed"), "include_closed")
+    if _err is not None:
+        return _err
+
+    view = request.args.get("view", "rows").strip().lower()
+    if view not in ("rows", "summary"):
+        return jsonify({"error": "view must be one of: rows, summary"}), 400
+
+    if include_closed:
+        quote_symbols = list(dict.fromkeys(tx["ticker"]
+                                           for tx in transactions))
+    else:
+        _net = _net_qty_by_ticker(transactions)
+        quote_symbols = [ticker for ticker, net_qty in _net.items()
+                         if abs(net_qty) > FLAT_QTY_TOL]
+
+    quotes = _decorate_transactions(transactions, display, quote_symbols)
+
+    if view == "summary":
+        return jsonify(_build_summary_payload(
+            transactions, display, quotes, include_closed))
     return jsonify(transactions)
 
 
@@ -5442,6 +5576,27 @@ def remove_transaction(tx_id):
     )
     # 204 No Content: success with nothing to say — the row is just gone.
     return "", 204
+
+
+@app.route("/api/transactions/ticker/<symbol>", methods=["GET"])
+def list_ticker_transactions(symbol):
+    """Return one ticker's decorated rows in THIS portfolio, newest first.
+
+    Same row shape and decoration as GET /api/transactions, fetched with
+    exactly one get_quote call for the requested ticker (zero calls when
+    the ticker has no rows here)."""
+    ticker = symbol.strip().upper()
+    if not ticker:
+        return jsonify({"error": "ticker is required"}), 400
+
+    display = request.args.get("currency", "CAD").strip().upper()
+    if display not in ("CAD", "NATIVE"):
+        return jsonify({"error": "currency must be one of: CAD, NATIVE"}), 400
+
+    transactions = db.get_transactions_for_ticker(g.portfolio_id, ticker)
+    if transactions:
+        _decorate_transactions(transactions, display, [ticker])
+    return jsonify(transactions)
 
 
 @app.route("/api/transactions/ticker/<symbol>", methods=["DELETE"])

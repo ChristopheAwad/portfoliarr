@@ -109,7 +109,7 @@ def test_ledger_js_filters_closed_groups_per_render():
     body = _function_body(js, "function renderLedger(")
     assert 'localStorage.getItem("showClosedPositions")' in body, \
         "renderLedger must read the preference per render, not at boot"
-    assert "Math.abs(groupSortKeys(txs).netQty) > 1e-9" in body, \
+    assert "Math.abs(g.net_qty) > 1e-9" in body, \
         "the keep condition must be tolerance-based (dust hides, shorts stay)"
     assert "showClosed" in body, \
         "the read result must gate the filter"
