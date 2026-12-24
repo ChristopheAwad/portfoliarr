@@ -279,7 +279,7 @@ def test_release_certificate_file_is_single_lowercase_digest():
     path = ROOT / "android/release-cert.sha256"
     assert path.exists(), \
         "the production signer fingerprint must live in android/release-cert.sha256"
-    raw = path.read_text()
+    raw = path.read_bytes().decode("ascii")
     assert ":" not in raw, \
         "the certificate file must hold a bare hex digest, not a colon-separated one"
     assert raw.endswith("\n") and raw.count("\n") == 1, \
