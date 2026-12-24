@@ -389,6 +389,31 @@ def test_apksigner_verification_logic_against_synthetic_output():
     assert result.returncode != 0
     assert "does not match" in result.stderr
 
+    # Uppercase digest is normalized to lowercase and passes.
+    result = _run_apksigner_verification(output(plain(valid.upper())), valid)
+    assert result.returncode == 0, result.stderr
+
+    # Number of signers > 1 fails.
+    result = _run_apksigner_verification(
+        output(plain(valid), signers=2), valid)
+    assert result.returncode != 0
+    assert "exactly one signer" in result.stderr
+
+    # Conflicting signer counts (1 and 2) fail.
+    text = (
+        "Verifies\nNumber of signers: 1\nNumber of signers: 2\n"
+        + plain(valid) + "\n"
+    )
+    result = _run_apksigner_verification(text, valid)
+    assert result.returncode != 0
+    assert "exactly one signer" in result.stderr
+
+    # Missing Number of signers line fails.
+    result = _run_apksigner_verification(
+        "Verifies\n" + plain(valid) + "\n", valid)
+    assert result.returncode != 0
+    assert "exactly one signer" in result.stderr
+
 
 def test_release_certificate_file_is_single_lowercase_digest():
     path = ROOT / "android/release-cert.sha256"
