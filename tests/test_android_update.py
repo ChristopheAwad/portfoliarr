@@ -263,8 +263,8 @@ def test_release_workflow_verifies_signer_certificate_and_package():
     assert "Number of signers:" in body, "the APK must have exactly one signer"
     assert "certificate SHA-256 digest:" in body, \
         "the signer certificate digest must be checked"
-    assert r"^Signer (\([^)]+\) )?#[0-9]+ certificate SHA-256 digest: [0-9a-fA-F]{64}$" in body, \
-        "both plain and SDK-ranged signer lines must be recognised"
+    assert r"^(Signer (\([^)]+\) )?#[0-9]+|V[0-9.]+ Signer:) certificate SHA-256 digest: [0-9a-fA-F]{64}$" in body, \
+        "plain, SDK-ranged, and Build Tools 36 V-scheme signer lines must be recognised"
     assert r"^Signer (\([^)]+\) )?#([2-9]|[0-9]{2,}) " in body, \
         "any signer index other than #1 must be rejected"
     assert "sort -u" in body, \
@@ -346,6 +346,46 @@ def test_apksigner_verification_logic_against_synthetic_output():
     )
     result = _run_apksigner_verification(output(ranged), valid)
     assert result.returncode == 0, result.stderr
+
+    # Build Tools 36 V-scheme lines pass. The public-key digest differs
+    # from the certificate digest, so a regex that matched it would
+    # wrongly fail with two unique digests.
+    def build_tools_36(digest, public_key_digest=other):
+        return [
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): false",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): false",
+            "Verified using v3.1 scheme (APK Signature Scheme v3.1): false",
+            "Verified using v3.2 scheme (APK Signature Scheme v3.2): false",
+            "Verified using v4 scheme (APK Signature Scheme v4): false",
+            "Verified for SourceStamp: false",
+            "Number of signers: 1",
+            "V2 Signer: certificate DN: CN=Unknown, OU=Unknown, O=Unknown, "
+            "L=Unknown, ST=Unknown, C=CA",
+            f"V2 Signer: certificate SHA-256 digest: {digest}",
+            f"V2 Signer: certificate SHA-1 digest: {'c2' * 20}",
+            f"V2 Signer: certificate MD5 digest: {'dc' * 16}",
+            "V2 Signer: key algorithm: RSA",
+            "V2 Signer: key size (bits): 4096",
+            f"V2 Signer: public key SHA-256 digest: {public_key_digest}",
+        ]
+
+    text = "\n".join(build_tools_36(valid)) + "\n"
+    result = _run_apksigner_verification(text, valid)
+    assert result.returncode == 0, result.stderr
+
+    # Build Tools 36 output with the debug certificate fails.
+    text = "\n".join(build_tools_36(DEBUG_CERT_SHA256)) + "\n"
+    result = _run_apksigner_verification(text, DEBUG_CERT_SHA256)
+    assert result.returncode != 0
+    assert "debug certificate" in result.stderr
+
+    # Build Tools 36 output with a wrong digest fails.
+    text = "\n".join(build_tools_36(other)) + "\n"
+    result = _run_apksigner_verification(text, valid)
+    assert result.returncode != 0
+    assert "does not match" in result.stderr
 
     # Repeated identical "Number of signers: 1" lines still pass.
     text = (
