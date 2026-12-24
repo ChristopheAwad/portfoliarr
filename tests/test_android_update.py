@@ -275,6 +275,24 @@ def test_release_workflow_verifies_signer_certificate_and_package():
     assert "aapt" in body, "package and version metadata must come from the APK"
 
 
+def test_release_certificate_file_is_single_lowercase_digest():
+    path = ROOT / "android/release-cert.sha256"
+    assert path.exists(), \
+        "the production signer fingerprint must live in android/release-cert.sha256"
+    raw = path.read_bytes().decode("ascii")
+    assert ":" not in raw, \
+        "the certificate file must hold a bare hex digest, not a colon-separated one"
+    assert raw.endswith("\n") and raw.count("\n") == 1, \
+        "the certificate file must be a single line with one trailing newline"
+    digest = raw[:-1]
+    assert "\r" not in digest and not any(c.isspace() for c in digest), \
+        "the certificate file must contain no internal whitespace or extra lines"
+    assert re.fullmatch(r"[0-9a-f]{64}", digest), \
+        "the certificate must be a single 64-character lowercase hex digest"
+    assert digest != DEBUG_CERT_SHA256, \
+        "the exposed debug certificate must never be the release certificate"
+
+
 def test_release_workflow_hashes_and_publishes_the_verified_file():
     body = yaml_code(source(WORKFLOW))
     assert "sha256sum" in body, "the workflow must hash the APK"
