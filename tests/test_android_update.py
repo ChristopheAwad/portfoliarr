@@ -20,7 +20,11 @@
 #   * no new Gradle library may sneak in — HttpURLConnection, a thread, and
 #     org.json already on the phone are the whole stack.
 
+import os
 import re
+import subprocess
+import tempfile
+import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -257,7 +261,16 @@ def test_release_workflow_verifies_signer_certificate_and_package():
     assert "verify --verbose --print-certs" in body, \
         "the APK signature and certificate must be inspected"
     assert "Number of signers:" in body, "the APK must have exactly one signer"
-    assert "Signer #1 certificate SHA-256 digest:" in body
+    assert "certificate SHA-256 digest:" in body, \
+        "the signer certificate digest must be checked"
+    assert r"^Signer (\([^)]+\) )?#[0-9]+ certificate SHA-256 digest: [0-9a-fA-F]{64}$" in body, \
+        "both plain and SDK-ranged signer lines must be recognised"
+    assert r"^Signer (\([^)]+\) )?#([2-9]|[0-9]{2,}) " in body, \
+        "any signer index other than #1 must be rejected"
+    assert "sort -u" in body, \
+        "repeated digests for one signer must deduplicate to a single value"
+    assert 'cat "$tmp/apksigner.txt" >&2' in body, \
+        "apksigner output must be shown when no digest is recognised"
     assert "android/release-cert.sha256" in body, \
         "the expected owner-confirmed certificate lives in the repository"
     assert "git ls-files --error-unmatch" in body, \
@@ -273,6 +286,133 @@ def test_release_workflow_verifies_signer_certificate_and_package():
     assert "versionCode='${VERSION_CODE}' versionName='${VERSION}'" in body, \
         "the built APK must report the exact VERSION and VERSION_CODE"
     assert "aapt" in body, "package and version metadata must come from the APK"
+
+
+def _run_apksigner_verification(apksigner_text, cert_sha256):
+    """Execute the workflow's extracted signer check against synthetic output."""
+    blocks = run_blocks(source(WORKFLOW))
+    block = next(b for b in blocks if "verify --verbose --print-certs" in b)
+    start_marker = "grep -q '^Verifies$'"
+    start = block.index(start_marker)
+    end_marker = (
+        '[ "$signer_sha" != "$DEBUG_CERT_SHA256" ] '
+        '|| fail "APK is signed with the exposed debug certificate"'
+    )
+    end = block.index(end_marker) + len(end_marker)
+    segment = textwrap.dedent(block[start:end])
+    header = (
+        "set -euo pipefail\n"
+        "fail() { printf '::error::%s\\n' \"$1\" >&2; exit 1; }\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "apksigner.txt").write_text(apksigner_text)
+        env = {
+            **os.environ,
+            "tmp": tmp,
+            "CERT_SHA256": cert_sha256,
+            "DEBUG_CERT_SHA256": DEBUG_CERT_SHA256,
+        }
+        return subprocess.run(
+            ["bash", "-c", header + segment + "\n"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+
+
+def test_apksigner_verification_logic_against_synthetic_output():
+    valid = "ab" * 32
+    other = "cd" * 32
+
+    def output(*signer_lines, signers=1):
+        lines = ["Verifies", f"Number of signers: {signers}", *signer_lines]
+        return "\n".join(lines) + "\n"
+
+    def plain(digest, index=1):
+        return f"Signer #{index} certificate SHA-256 digest: {digest}"
+
+    # Single plain signer line with the expected digest passes.
+    result = _run_apksigner_verification(output(plain(valid)), valid)
+    assert result.returncode == 0, result.stderr
+
+    # Repeated identical signer lines (newer build-tools emit one per
+    # scheme) deduplicate and still pass.
+    result = _run_apksigner_verification(
+        output(plain(valid), plain(valid)), valid)
+    assert result.returncode == 0, result.stderr
+
+    # SDK-ranged signer line passes.
+    ranged = (
+        "Signer (minSdkVersion=24, maxSdkVersion=2147483647) "
+        f"#1 certificate SHA-256 digest: {valid}"
+    )
+    result = _run_apksigner_verification(output(ranged), valid)
+    assert result.returncode == 0, result.stderr
+
+    # Repeated identical "Number of signers: 1" lines still pass.
+    text = (
+        "Verifies\nNumber of signers: 1\nNumber of signers: 1\n"
+        + plain(valid) + "\n"
+    )
+    result = _run_apksigner_verification(text, valid)
+    assert result.returncode == 0, result.stderr
+
+    # Two different digests fail.
+    result = _run_apksigner_verification(
+        output(plain(valid), plain(other)), valid)
+    assert result.returncode != 0
+    assert "exactly one unique certificate digest" in result.stderr
+
+    # Zero digest lines fail and dump the apksigner output for drift.
+    text = output()
+    result = _run_apksigner_verification(text, valid)
+    assert result.returncode != 0
+    assert "no release certificate digest" in result.stderr
+    assert "Number of signers: 1" in result.stderr
+
+    # A Signer #2 line fails.
+    result = _run_apksigner_verification(
+        output(plain(valid), plain(valid, index=2)), valid)
+    assert result.returncode != 0
+
+    # The debug certificate fails even when it is the expected certificate.
+    result = _run_apksigner_verification(
+        output(plain(DEBUG_CERT_SHA256)), DEBUG_CERT_SHA256)
+    assert result.returncode != 0
+    assert "debug certificate" in result.stderr
+
+    # The debug certificate also fails against a valid expected certificate.
+    result = _run_apksigner_verification(
+        output(plain(DEBUG_CERT_SHA256)), valid)
+    assert result.returncode != 0
+
+    # A wrong digest fails.
+    result = _run_apksigner_verification(output(plain(other)), valid)
+    assert result.returncode != 0
+    assert "does not match" in result.stderr
+
+    # Uppercase digest is normalized to lowercase and passes.
+    result = _run_apksigner_verification(output(plain(valid.upper())), valid)
+    assert result.returncode == 0, result.stderr
+
+    # Number of signers > 1 fails.
+    result = _run_apksigner_verification(
+        output(plain(valid), signers=2), valid)
+    assert result.returncode != 0
+    assert "exactly one signer" in result.stderr
+
+    # Conflicting signer counts (1 and 2) fail.
+    text = (
+        "Verifies\nNumber of signers: 1\nNumber of signers: 2\n"
+        + plain(valid) + "\n"
+    )
+    result = _run_apksigner_verification(text, valid)
+    assert result.returncode != 0
+    assert "exactly one signer" in result.stderr
+
+    # Missing Number of signers line fails.
+    result = _run_apksigner_verification(
+        "Verifies\n" + plain(valid) + "\n", valid)
+    assert result.returncode != 0
+    assert "exactly one signer" in result.stderr
 
 
 def test_release_certificate_file_is_single_lowercase_digest():
