@@ -375,6 +375,34 @@ def test_apksigner_verification_logic_against_synthetic_output():
     result = _run_apksigner_verification(text, valid)
     assert result.returncode == 0, result.stderr
 
+    # Build Tools 36 multi-scheme output: V1, V2, and V3 signers all report
+    # the same certificate digest, so deduplication yields one value and passes.
+    multi_scheme = [
+        "Verifies",
+        "Verified using v1 scheme (JAR signing): true",
+        "Verified using v2 scheme (APK Signature Scheme v2): true",
+        "Verified using v3 scheme (APK Signature Scheme v3): true",
+        "Verified using v3.1 scheme (APK Signature Scheme v3.1): false",
+        "Verified using v3.2 scheme (APK Signature Scheme v3.2): false",
+        "Verified using v4 scheme (APK Signature Scheme v4): false",
+        "Verified for SourceStamp: false",
+        "Number of signers: 1",
+    ]
+    for scheme in ("V1", "V2", "V3"):
+        multi_scheme += [
+            f"{scheme} Signer: certificate DN: CN=Unknown, OU=Unknown, "
+            "O=Unknown, L=Unknown, ST=Unknown, C=CA",
+            f"{scheme} Signer: certificate SHA-256 digest: {valid}",
+            f"{scheme} Signer: certificate SHA-1 digest: {'c2' * 20}",
+            f"{scheme} Signer: certificate MD5 digest: {'dc' * 16}",
+            f"{scheme} Signer: key algorithm: RSA",
+            f"{scheme} Signer: key size (bits): 4096",
+            f"{scheme} Signer: public key SHA-256 digest: {other}",
+        ]
+    text = "\n".join(multi_scheme) + "\n"
+    result = _run_apksigner_verification(text, valid)
+    assert result.returncode == 0, result.stderr
+
     # Build Tools 36 output with the debug certificate fails.
     text = "\n".join(build_tools_36(DEBUG_CERT_SHA256)) + "\n"
     result = _run_apksigner_verification(text, DEBUG_CERT_SHA256)
@@ -860,3 +888,24 @@ def test_version_code_floor_still_holds():
     assert int(match.group(1)) > 5, \
         "VERSION_CODE must exceed 5 (the release/android-baseline-1.4 APK) " \
         "or the update refuses to install over it"
+
+
+def test_release_packaging_resource_and_signing_pins():
+    props = source("android/gradle.properties")
+    assert re.search(
+        r"^android\.enableResourceOptimizations=false$", props, re.MULTILINE
+    ), (
+        "resource optimizations must stay off so AAPT2 path shortening "
+        "cannot break Samsung One UI PackageInstaller parsing"
+    )
+    build = code("android/app/build.gradle.kts")
+    assert "enableV1Signing = true" in build, \
+        "release signing must enable the V1 scheme for direct sideload"
+    assert "enableV2Signing = true" in build, \
+        "release signing must enable the V2 scheme for direct sideload"
+    assert "enableV3Signing = true" in build, \
+        "release signing must enable the V3 scheme for direct sideload"
+    assert "includeInApk = false" in build, \
+        "dependenciesInfo must not be embedded in the release APK"
+    assert "includeInBundle = false" in build, \
+        "dependenciesInfo must not be embedded in the release bundle"
