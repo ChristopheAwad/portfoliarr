@@ -892,10 +892,13 @@ def test_version_code_floor_still_holds():
 
 def test_release_packaging_resource_and_signing_pins():
     props = source("android/gradle.properties")
-    assert "android.enableResourceOptimizations=false" in props, \
-        "resource optimizations must stay off so AAPT2 path shortening " \
+    assert re.search(
+        r"^android\.enableResourceOptimizations=false$", props, re.MULTILINE
+    ), (
+        "resource optimizations must stay off so AAPT2 path shortening "
         "cannot break Samsung One UI PackageInstaller parsing"
-    build = source("android/app/build.gradle.kts")
+    )
+    build = code("android/app/build.gradle.kts")
     assert "enableV1Signing = true" in build, \
         "release signing must enable the V1 scheme for direct sideload"
     assert "enableV2Signing = true" in build, \
