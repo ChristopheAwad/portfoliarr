@@ -11,6 +11,9 @@ package com.portfoliarr.app
 
 import android.content.Context
 import android.webkit.CookieManager
+import com.portfoliarr.app.widget.PortfolioWidgetProvider
+import com.portfoliarr.app.widget.WatchlistWidgetProvider
+import com.portfoliarr.app.widget.WidgetStore
 
 object SessionControl {
 
@@ -37,5 +40,20 @@ object SessionControl {
         val cookies = CookieManager.getInstance()
         cookies.removeAllCookies(null)
         cookies.flush()
+        clearWidgets(context)
+    }
+
+    /**
+     * Remove every widget trace tied to the signed-out / repointed session:
+     * stored tokens and caches, all scheduled widget work, and a repaint of
+     * whatever widgets remain so they fall back to their connect state
+     * instead of painting numbers fetched under the old login.
+     */
+    fun clearWidgets(context: Context) {
+        WidgetStore(context).clearAll()
+        PortfolioWidgetProvider.cancelAll(context)
+        WatchlistWidgetProvider.cancelAll(context)
+        PortfolioWidgetProvider.repaintAll(context)
+        WatchlistWidgetProvider.repaintAll(context)
     }
 }

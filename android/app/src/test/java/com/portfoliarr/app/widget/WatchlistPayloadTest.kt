@@ -171,6 +171,58 @@ class WatchlistPayloadTest {
     }
 
     @Test
+    fun nonPositivePricesBecomeNull() {
+        for (literal in listOf("0", "0.0", "-1.5")) {
+            val parsed = WatchlistPayload.parse(
+                """{"symbols":["AAA"],"quotes":[{"symbol":"AAA","price":$literal,"change":1.0,"currency":"USD"}],"truncated_count":0}"""
+            )
+            assertNotNull(parsed)
+            assertNull("price $literal must be null", parsed!!.rows[0].price)
+            assertEquals(1.0, parsed!!.rows[0].change!!, 0.0)
+        }
+    }
+
+    @Test
+    fun blankSymbolsAreSkippedAndDuplicatesDeduped() {
+        val parsed = WatchlistPayload.parse(
+            """{"symbols":["AAA","   ","AAA","BBB","BBB",""],"quotes":[],"truncated_count":0}""")
+        assertNotNull(parsed)
+        assertEquals(listOf("AAA", "BBB"), parsed!!.symbols)
+        assertEquals(listOf("AAA", "BBB"), parsed!!.rows.map { it.symbol })
+    }
+
+    @Test
+    fun currencyIsTrimmedUppercasedAndLengthChecked() {
+        fun currencyOf(currencyJson: String): String? {
+            val parsed = WatchlistPayload.parse(
+                """{"symbols":["AAA"],"quotes":[{"symbol":"AAA","price":10.0,"currency":$currencyJson}],"truncated_count":0}"""
+            )
+            assertNotNull(parsed)
+            return parsed!!.rows[0].currency
+        }
+        assertEquals("USD", currencyOf("\" usd \""))
+        assertEquals("CAD", currencyOf("\"cad\""))
+        assertNull(currencyOf("\"   \""))
+        assertNull(currencyOf("\"ABCDEFGHI\""))
+        assertEquals("ABCDEFGH", currencyOf("\" abcdefgh \""))
+    }
+
+    @Test
+    fun truncatedCountRoundsAndClamps() {
+        fun truncatedOf(value: String): Int {
+            val parsed = WatchlistPayload.parse(
+                """{"symbols":["AAA"],"quotes":[],"truncated_count":$value}"""
+            )
+            assertNotNull(parsed)
+            return parsed!!.truncatedCount
+        }
+        assertEquals(3, truncatedOf("2.6"))
+        assertEquals(2, truncatedOf("2.4"))
+        assertEquals(0, truncatedOf("-3"))
+        assertEquals(0, truncatedOf("-0.4"))
+    }
+
+    @Test
     fun nullBlankAndMalformedPayloadsDoNotParse() {
         assertNull(WatchlistPayload.parse(null))
         assertNull(WatchlistPayload.parse(""))

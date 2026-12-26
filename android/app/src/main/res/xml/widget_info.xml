@@ -16,6 +16,7 @@
     android:updatePeriodMillis="0"
     android:initialLayout="@layout/widget_small"
     android:previewLayout="@layout/widget_preview_portfolio"
+    android:previewImage="@drawable/widget_preview_portfolio_img"
     android:configure="com.portfoliarr.app.widget.WidgetConfigActivity"
     android:widgetCategory="home_screen"
     android:widgetFeatures="reconfigurable"

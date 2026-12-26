@@ -28,6 +28,11 @@ object WidgetSummary {
         val totalGainPct: Double?,
         val currency: String,
         val portfolioName: String? = null,
+        // Additive server freshness (Wave 1): served_at epoch SECONDS
+        // converted to millis, and the SWR stale flag. Both stay at their
+        // defaults on an older server that does not send them.
+        val servedAtMs: Long? = null,
+        val stale: Boolean = false,
     )
 
     private val REQUIRED_KEYS = listOf(
@@ -71,6 +76,15 @@ object WidgetSummary {
         val unpricedLength = json.arrayLength("unpriced") ?: return null
         if (unpricedLength != 0) return null
 
+        // Optional freshness fields: absent stays backward-compatible
+        // (servedAtMs null, stale false); a mistyped served_at/stale is
+        // ignored the same way rather than sinking a complete payload.
+        val servedAtMs = (json.value("served_at") as? Number)
+            ?.toDouble()
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { (it * 1000.0).toLong() }
+        val stale = json.value("stale") as? Boolean ?: false
+
         return Snapshot(
             totalValue = totalValue,
             dayGain = dayGain,
@@ -80,6 +94,8 @@ object WidgetSummary {
             currency = currency,
             portfolioName = (json.value("portfolio_name") as? String)
                 ?.takeIf { it.isNotBlank() },
+            servedAtMs = servedAtMs,
+            stale = stale,
         )
     }
 

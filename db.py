@@ -1506,15 +1506,20 @@ def create_widget_token(user_id, portfolio_id, token_hash, created_at,
     with _connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         if replace_token_id is not None:
+            # The replaced row must be owned AND of the same scope: a
+            # portfolio token can never be replaced by a watchlist one
+            # (or vice versa).
             owned = conn.execute(
-                "SELECT 1 FROM widget_tokens WHERE id = ? AND user_id = ?",
-                (replace_token_id, user_id),
+                "SELECT 1 FROM widget_tokens WHERE id = ? AND user_id = ?"
+                " AND scope = ?",
+                (replace_token_id, user_id, scope),
             ).fetchone()
             if owned is None:
                 raise ValueError("replace_not_owned")
             conn.execute(
-                "DELETE FROM widget_tokens WHERE id = ? AND user_id = ?",
-                (replace_token_id, user_id),
+                "DELETE FROM widget_tokens WHERE id = ? AND user_id = ?"
+                " AND scope = ?",
+                (replace_token_id, user_id, scope),
             )
         count = conn.execute(
             "SELECT COUNT(*) FROM widget_tokens WHERE user_id = ?",
@@ -1549,6 +1554,7 @@ def get_widget_token(token_hash):
             SELECT t.id, t.user_id, t.portfolio_id, t.scope, t.created_at,
                    t.last_used_at, p.name AS portfolio_name
             FROM widget_tokens t
+            JOIN users u ON u.id = t.user_id
             LEFT JOIN portfolios p ON p.id = t.portfolio_id
                 AND p.user_id = t.user_id
             WHERE t.token_hash = ?

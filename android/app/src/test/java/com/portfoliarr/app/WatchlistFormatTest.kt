@@ -44,8 +44,24 @@ class WatchlistFormatTest {
 
     @Test
     fun roundsHalfUpAtTheBoundary() {
-        assertEquals("0.13 USD", WatchlistFormat.priceText(0.125, "USD"))
+        assertEquals("0.125 USD", WatchlistFormat.priceText(0.125, "USD"))
         assertEquals("+0.13%", WatchlistFormat.changePercentText(0.125))
+    }
+
+    @Test
+    fun subCentAndSubDollarPricesUseAdaptivePrecision() {
+        assertEquals("182.50 USD", WatchlistFormat.priceText(182.5, "USD"))
+        assertEquals("1.00 USD", WatchlistFormat.priceText(1.0, "USD"))
+        assertEquals("0.10 USD", WatchlistFormat.priceText(0.1, "USD"))
+        assertEquals("0.50 USD", WatchlistFormat.priceText(0.5, "USD"))
+        assertEquals("0.1235 USD", WatchlistFormat.priceText(0.12345, "USD"))
+        assertEquals("0.01 USD", WatchlistFormat.priceText(0.01, "USD"))
+        assertEquals("0.0099 USD", WatchlistFormat.priceText(0.0099, "USD"))
+        assertEquals("0.004 USD", WatchlistFormat.priceText(0.004, "USD"))
+        assertEquals("0.0004 USD", WatchlistFormat.priceText(0.0004, "USD"))
+        assertEquals("0.00004 USD", WatchlistFormat.priceText(0.00004, "USD"))
+        assertEquals("-0.0004 USD", WatchlistFormat.priceText(-0.0004, "USD"))
+        assertEquals("0.00 USD", WatchlistFormat.priceText(0.0, "USD"))
     }
 
     @Test

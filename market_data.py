@@ -41,6 +41,9 @@ TTL_SECONDS = 120
 QUOTE_HARD_TTL_SECONDS = 30 * 60  # 1800
 # SQLite persistence TTL for slow-changing metadata (names/profiles/fund mixes).
 METADATA_DISK_TTL_SECONDS = 7 * 24 * 3600
+# A single-flight waiter never blocks longer than this on another caller's
+# fetch: a stalled owner raises TimeoutError instead of hanging forever.
+_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS = 12.0
 
 # ── Stale-While-Revalidate plumbing (#134) ─────────────────────────────
 # Request-scoped scope dict set by app.py via stale_serving_scope(); shared
@@ -661,7 +664,7 @@ def get_quote(symbol):
     #    on their future (outside the lock) and hand back a defensive copy
     #    of whatever they learned — success or the exact same failure.
     if waiter is not None:
-        data = dict(waiter.result())
+        data = dict(waiter.result(timeout=_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS))
         perf.record("market.get_quote",
                     (time.perf_counter() - started) * 1000, cache="wait")
         return data

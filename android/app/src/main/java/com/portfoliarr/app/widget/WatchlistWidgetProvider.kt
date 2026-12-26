@@ -5,6 +5,7 @@ import android.appwidget.AppWidgetProvider
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -69,9 +70,7 @@ class WatchlistWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onDisabled(context: Context) {
-        val workManager = WorkManager.getInstance(context)
-        workManager.cancelUniqueWork(PERIODIC_WORK)
-        workManager.cancelUniqueWork(IMMEDIATE_WORK)
+        cancelAll(context)
     }
 
     override fun onRestored(
@@ -97,6 +96,8 @@ class WatchlistWidgetProvider : AppWidgetProvider() {
         super.onReceive(context, intent)
         if (intent.action == ACTION_REFRESH) {
             refreshNow(context)
+        } else if (intent.action == Intent.ACTION_CONFIGURATION_CHANGED) {
+            repaintAll(context)
         }
     }
 
@@ -109,21 +110,46 @@ class WatchlistWidgetProvider : AppWidgetProvider() {
         private const val PERIOD_MINUTES = 30L
 
         @JvmStatic
+        fun cancelAll(context: Context) {
+            val workManager = WorkManager.getInstance(context)
+            workManager.cancelUniqueWork(PERIODIC_WORK)
+            workManager.cancelUniqueWork(IMMEDIATE_WORK)
+        }
+
+        @JvmStatic
+        fun repaintAll(context: Context) {
+            val appWidgetManager = AppWidgetManager.getInstance(context)
+            val component = android.content.ComponentName(
+                context, WatchlistWidgetProvider::class.java)
+            val appWidgetIds = appWidgetManager.getAppWidgetIds(component)
+            for (appWidgetId in appWidgetIds) {
+                WatchlistWidgetRenderer.render(context, appWidgetId)
+            }
+            if (appWidgetIds.isNotEmpty()) {
+                appWidgetManager.notifyAppWidgetViewDataChanged(
+                    appWidgetIds, R.id.widget_watchlist_list)
+            }
+        }
+
+        @JvmStatic
         fun refreshNow(context: Context) {
             val request = OneTimeWorkRequestBuilder<WatchlistWidgetWorker>()
                 .setConstraints(networkConstraints())
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
-                IMMEDIATE_WORK, ExistingWorkPolicy.KEEP, request)
+                IMMEDIATE_WORK, ExistingWorkPolicy.REPLACE, request)
         }
 
-        private fun ensurePeriodic(context: Context) {
+        @JvmStatic
+        fun ensurePeriodic(context: Context) {
             val request = PeriodicWorkRequestBuilder<WatchlistWidgetWorker>(
                 PERIOD_MINUTES, TimeUnit.MINUTES)
                 .setConstraints(networkConstraints())
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                PERIODIC_WORK, ExistingPeriodicWorkPolicy.KEEP, request)
+                PERIODIC_WORK, ExistingPeriodicWorkPolicy.UPDATE, request)
         }
 
         private fun networkConstraints() = Constraints.Builder()

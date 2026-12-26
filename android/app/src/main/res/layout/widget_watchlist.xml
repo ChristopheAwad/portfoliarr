@@ -73,7 +73,7 @@
         android:ellipsize="end"
         android:gravity="center"
         android:includeFontPadding="false"
-        android:maxLines="2"
+        android:maxLines="3"
         android:padding="8dp"
         android:textColor="@color/widget_text_muted"
         android:textSize="12sp"
@@ -86,5 +86,6 @@
         android:layout_marginTop="4dp"
         android:divider="@color/widget_border"
         android:dividerHeight="1dp"
-        android:scrollbars="vertical" />
+        android:scrollbars="vertical"
+        android:visibility="gone" />
 </LinearLayout>

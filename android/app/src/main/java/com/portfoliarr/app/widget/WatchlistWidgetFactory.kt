@@ -3,6 +3,7 @@ package com.portfoliarr.app.widget
 import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
+import android.view.View
 import android.widget.RemoteViews
 import android.widget.RemoteViewsService
 import androidx.core.content.ContextCompat
@@ -61,17 +62,28 @@ class WatchlistWidgetFactory(
     override fun getViewAt(position: Int): RemoteViews {
         val views = RemoteViews(
             context.packageName, R.layout.widget_watchlist_item)
-        val current = parsed ?: return views
+        val current = parsed ?: run {
+            views.setOnClickFillInIntent(R.id.watchlist_item_root, Intent())
+            resetRowColors(views)
+            return views
+        }
 
         if (position == current.rows.size && current.truncatedCount > 0) {
             val footerText = context.getString(
                 R.string.widget_watchlist_more, current.truncatedCount)
+            views.setOnClickFillInIntent(R.id.watchlist_item_root, Intent())
             views.setTextViewText(R.id.watchlist_item_symbol, footerText)
             views.setContentDescription(R.id.watchlist_item_root, footerText)
             views.setTextViewText(R.id.watchlist_item_price, "")
             views.setTextViewText(R.id.watchlist_item_change, "")
+            // Hide the unused columns so the symbol takes the full row.
+            views.setViewVisibility(R.id.watchlist_item_price, View.GONE)
+            views.setViewVisibility(R.id.watchlist_item_change, View.GONE)
             views.setTextColor(
                 R.id.watchlist_item_symbol,
+                ContextCompat.getColor(context, R.color.widget_text_muted))
+            views.setTextColor(
+                R.id.watchlist_item_price,
                 ContextCompat.getColor(context, R.color.widget_text_muted))
             views.setTextColor(
                 R.id.watchlist_item_change,
@@ -79,7 +91,14 @@ class WatchlistWidgetFactory(
             return views
         }
 
-        val row = current.rows.getOrNull(position) ?: return views
+        val row = current.rows.getOrNull(position) ?: run {
+            views.setOnClickFillInIntent(R.id.watchlist_item_root, Intent())
+            resetRowColors(views)
+            return views
+        }
+        views.setOnClickFillInIntent(R.id.watchlist_item_root, Intent())
+        views.setViewVisibility(R.id.watchlist_item_price, View.VISIBLE)
+        views.setViewVisibility(R.id.watchlist_item_change, View.VISIBLE)
         views.setTextViewText(R.id.watchlist_item_symbol, row.symbol)
 
         if (row.price == null || row.currency == null) {
@@ -88,6 +107,12 @@ class WatchlistWidgetFactory(
             // always used, never a fabricated zero price.
             views.setTextViewText(R.id.watchlist_item_price, "—")
             views.setTextViewText(R.id.watchlist_item_change, "")
+            views.setTextColor(
+                R.id.watchlist_item_symbol,
+                ContextCompat.getColor(context, R.color.widget_text))
+            views.setTextColor(
+                R.id.watchlist_item_price,
+                ContextCompat.getColor(context, R.color.widget_text))
             views.setTextColor(
                 R.id.watchlist_item_change,
                 ContextCompat.getColor(context, R.color.widget_up))
@@ -102,16 +127,26 @@ class WatchlistWidgetFactory(
         val pctText = WatchlistFormat.changePercentText(row.changePct)
         views.setTextViewText(R.id.watchlist_item_price, priceText)
         views.setTextViewText(R.id.watchlist_item_change, pctText)
-        val up = WatchlistFormat.isUp(row.change ?: 0.0)
+        val up = WatchlistFormat.isUp(row.change ?: row.changePct ?: 0.0)
         views.setContentDescription(
             R.id.watchlist_item_root,
-            context.getString(
-                R.string.widget_a11y_row,
-                row.symbol,
-                priceText,
-                if (up) context.getString(R.string.widget_a11y_up)
-                else context.getString(R.string.widget_a11y_down),
-                pctText))
+            if (pctText.isEmpty()) {
+                "${row.symbol}, $priceText"
+            } else {
+                context.getString(
+                    R.string.widget_a11y_row,
+                    row.symbol,
+                    priceText,
+                    if (up) context.getString(R.string.widget_a11y_up)
+                    else context.getString(R.string.widget_a11y_down),
+                    pctText)
+            })
+        views.setTextColor(
+            R.id.watchlist_item_symbol,
+            ContextCompat.getColor(context, R.color.widget_text))
+        views.setTextColor(
+            R.id.watchlist_item_price,
+            ContextCompat.getColor(context, R.color.widget_text))
         views.setTextColor(
             R.id.watchlist_item_change,
             ContextCompat.getColor(
@@ -120,8 +155,40 @@ class WatchlistWidgetFactory(
         return views
     }
 
-    override fun getLoadingView(): RemoteViews =
-        RemoteViews(context.packageName, R.layout.widget_watchlist_item)
+    private fun resetRowColors(views: RemoteViews) {
+        views.setViewVisibility(R.id.watchlist_item_price, View.VISIBLE)
+        views.setViewVisibility(R.id.watchlist_item_change, View.VISIBLE)
+        views.setTextColor(
+            R.id.watchlist_item_symbol,
+            ContextCompat.getColor(context, R.color.widget_text))
+        views.setTextColor(
+            R.id.watchlist_item_price,
+            ContextCompat.getColor(context, R.color.widget_text))
+        views.setTextColor(
+            R.id.watchlist_item_change,
+            ContextCompat.getColor(context, R.color.widget_up))
+    }
+
+    override fun getLoadingView(): RemoteViews {
+        val views = RemoteViews(
+            context.packageName, R.layout.widget_watchlist_item)
+        views.setOnClickFillInIntent(R.id.watchlist_item_root, Intent())
+        views.setTextViewText(R.id.watchlist_item_symbol, "—")
+        views.setTextViewText(R.id.watchlist_item_price, "")
+        views.setTextViewText(R.id.watchlist_item_change, "")
+        views.setViewVisibility(R.id.watchlist_item_price, View.VISIBLE)
+        views.setViewVisibility(R.id.watchlist_item_change, View.VISIBLE)
+        views.setTextColor(
+            R.id.watchlist_item_symbol,
+            ContextCompat.getColor(context, R.color.widget_text))
+        views.setTextColor(
+            R.id.watchlist_item_price,
+            ContextCompat.getColor(context, R.color.widget_text))
+        views.setTextColor(
+            R.id.watchlist_item_change,
+            ContextCompat.getColor(context, R.color.widget_up))
+        return views
+    }
 
     override fun getViewTypeCount(): Int = 1
 

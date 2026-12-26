@@ -34,6 +34,7 @@
         android:includeFontPadding="false"
         android:singleLine="true"
         android:textColor="@color/widget_text"
+        android:textDirection="ltr"
         android:textSize="12sp" />
 
     <TextView
@@ -42,8 +43,11 @@
         android:layout_height="wrap_content"
         android:layout_marginStart="6dp"
         android:ellipsize="end"
+        android:gravity="end"
         android:includeFontPadding="false"
+        android:minWidth="56dp"
         android:singleLine="true"
         android:textColor="@color/widget_up"
+        android:textDirection="ltr"
         android:textSize="12sp" />
 </LinearLayout>

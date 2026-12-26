@@ -1,6 +1,111 @@
 package com.portfoliarr.app.widget
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Encrypts widget bearer tokens at rest.
+ *
+ * [encrypt] returns the ciphertext payload to store after the `enc:v1:`
+ * prefix, or null when encryption is unavailable (callers must then refuse
+ * to save rather than fall back to plaintext). [decrypt] reverses it, or
+ * returns null on any permanent failure (corrupt ciphertext, bad GCM tag,
+ * invalidated key) so a snapshot simply yields a null token instead of
+ * crashing a background refresh.
+ */
+interface TokenCipher {
+    fun encrypt(plain: String): String?
+    fun decrypt(payload: String): String?
+}
+
+/**
+ * Android Keystore AES-256-GCM [TokenCipher] under its own dedicated alias,
+ * following the same safe pattern as SecretStore: a non-exportable key
+ * generated inside the TEE, with NO user-authentication binding, so
+ * background WorkManager refreshes can decrypt while the phone is locked
+ * (unlike the session cookie, a widget token is a scoped, revocable,
+ * read-only credential and needs no prompt).
+ *
+ * Stored payload: Base64(IV || ciphertext-with-tag). Any failure decrypts
+ * to null — corrupt data, a regenerated key, or a transient keystore error
+ * must never crash the widget pipeline.
+ */
+class KeystoreTokenCipher : TokenCipher {
+
+    override fun encrypt(plain: String): String? = try {
+        val key = obtainKey() ?: return null
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val ciphertext = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        val combined = cipher.iv + ciphertext
+        Base64.encodeToString(combined, Base64.NO_WRAP)
+    } catch (e: Exception) {
+        null
+    }
+
+    override fun decrypt(payload: String): String? = try {
+        val key = obtainKey() ?: return null
+        val combined = Base64.decode(payload, Base64.NO_WRAP)
+        if (combined.size <= GCM_IV_BYTES) {
+            null
+        } else {
+            val iv = combined.copyOfRange(0, GCM_IV_BYTES)
+            val ciphertext = combined.copyOfRange(GCM_IV_BYTES, combined.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(
+                Cipher.DECRYPT_MODE, key,
+                GCMParameterSpec(GCM_TAG_BITS, iv),
+            )
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        }
+    } catch (e: Exception) {
+        // Corrupt ciphertext, bad GCM tag, permanently invalidated key, or
+        // a transient keystore failure: all surface as "no token" rather
+        // than an exception in a background worker or renderer.
+        null
+    }
+
+    private fun obtainKey(): SecretKey? = try {
+        val keyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
+        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey) ?: generateKey()
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun generateKey(): SecretKey {
+        val generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES, PROVIDER,
+        )
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        // generateKey() registers the entry under KEY_ALIAS itself; calling
+        // setEntry on top throws on a real device (see SecretStore).
+        return generator.generateKey()
+    }
+
+    private companion object {
+        const val PROVIDER = "AndroidKeyStore"
+        const val KEY_ALIAS = "portfoliarr_widget_token_key"
+        const val TRANSFORMATION = "AES/GCM/NoPadding"
+        const val GCM_TAG_BITS = 128
+        const val GCM_IV_BYTES = 12
+    }
+}
 
 /**
  * Per-widget configuration and cache (#51).
@@ -8,13 +113,15 @@ import android.content.Context
  * The Android launcher can host several widget instances, each bound to its
  * own portfolio, so every value is keyed by appWidgetId. The token is a
  * scoped, revocable, read-only credential — not the session — and it must be
- * readable by a background worker with no prompt, so it lives in this
- * app-private preferences file (the OS sandbox is the at-rest protection;
- * encrypting it under the biometric keystore would make the widget unable to
- * refresh while the phone is locked). These preferences are excluded from
- * Android backup (the widget prefs file is named in the manifest's backup
- * exclusions), so a restored backup can never resurrect a token onto a
- * different device or a stale server origin.
+ * readable by a background worker with no prompt, so it is encrypted at
+ * rest under a dedicated non-auth-bound keystore key (see
+ * [KeystoreTokenCipher]) rather than the biometric session key, which
+ * would make the widget unable to refresh while the phone is locked.
+ * Values are stored with an `enc:v1:` prefix; legacy plaintext tokens from
+ * older builds still read, and every new save encrypts. These preferences
+ * are excluded from Android backup (the widget prefs file is named in the
+ * manifest's backup exclusions), so a restored backup can never resurrect
+ * a token onto a different device or a stale server origin.
  *
  * The cached payload is what lets a widget paint instantly on add/resize/
  * reboot, before the network answers; fetchedAt feeds the "as of" line and
@@ -29,12 +136,16 @@ import android.content.Context
  * through [KeyValueStore] with all values encoded as strings, which keeps
  * this class fully testable on a plain JVM with a fake store.
  */
-class WidgetStore internal constructor(private val kv: KeyValueStore) {
+class WidgetStore internal constructor(
+    private val kv: KeyValueStore,
+    private val tokenCipher: TokenCipher,
+) {
 
     constructor(context: Context) : this(
         SharedPreferencesKeyValueStore(
             context.applicationContext.getSharedPreferences(
-                PREFS_NAME, Context.MODE_PRIVATE))
+                PREFS_NAME, Context.MODE_PRIVATE)),
+        KeystoreTokenCipher(),
     )
 
     /**
@@ -56,7 +167,7 @@ class WidgetStore internal constructor(private val kv: KeyValueStore) {
 
     fun snapshot(id: Int): WidgetSnapshot = synchronized(LOCK) {
         WidgetSnapshot(
-            token = kv.getString(key("token", id)),
+            token = decodeToken(kv.getString(key("token", id))),
             tokenId = kv.getString(key("token_id", id))?.toIntOrNull() ?: -1,
             portfolioName = kv.getString(key("name", id)),
             origin = kv.getString(key("origin", id)),
@@ -67,30 +178,35 @@ class WidgetStore internal constructor(private val kv: KeyValueStore) {
         )
     }
 
+    /**
+     * Store a widget's config with its token encrypted at rest. Returns
+     * whether the synchronous commit (and the encryption) succeeded, so
+     * the connect flow can fail loudly instead of losing the token.
+     */
     fun saveConfig(
         id: Int,
         token: String,
         tokenId: Int,
         portfolioName: String,
         origin: String,
-    ) {
-        synchronized(LOCK) {
-            val generation = currentGeneration(id)
-            kv.transact(
-                puts = mapOf(
-                    key("token", id) to token,
-                    key("token_id", id) to tokenId.toString(),
-                    key("name", id) to portfolioName,
-                    key("origin", id) to origin,
-                    key("gen", id) to (generation + 1).toString(),
-                ),
-                removes = setOf(
-                    key("payload", id),
-                    key("fetched_at", id),
-                    key("failed", id),
-                ),
-            )
-        }
+    ): Boolean = synchronized(LOCK) {
+        val encrypted = tokenCipher.encrypt(token)?.let { ENCRYPTED_PREFIX + it }
+            ?: return@synchronized false
+        val generation = currentGeneration(id)
+        kv.transact(
+            puts = mapOf(
+                key("token", id) to encrypted,
+                key("token_id", id) to tokenId.toString(),
+                key("name", id) to portfolioName,
+                key("origin", id) to origin,
+                key("gen", id) to (generation + 1).toString(),
+            ),
+            removes = setOf(
+                key("payload", id),
+                key("fetched_at", id),
+                key("failed", id),
+            ),
+        )
     }
 
     /**
@@ -117,7 +233,6 @@ class WidgetStore internal constructor(private val kv: KeyValueStore) {
                 ),
                 removes = emptySet(),
             )
-            true
         }
     }
 
@@ -135,7 +250,6 @@ class WidgetStore internal constructor(private val kv: KeyValueStore) {
                 puts = mapOf(key("failed", id) to "true"),
                 removes = emptySet(),
             )
-            true
         }
     }
 
@@ -165,7 +279,6 @@ class WidgetStore internal constructor(private val kv: KeyValueStore) {
                     key("failed", id),
                 ),
             )
-            true
         }
     }
 
@@ -184,7 +297,6 @@ class WidgetStore internal constructor(private val kv: KeyValueStore) {
                 puts = mapOf(key("name", id) to name),
                 removes = emptySet(),
             )
-            true
         }
     }
 
@@ -243,6 +355,24 @@ class WidgetStore internal constructor(private val kv: KeyValueStore) {
         }
     }
 
+    /**
+     * Atomically remove every widget key for every widget id, in one
+     * batch under [LOCK] (e.g. "Forget this phone" in SessionControl).
+     * Returns whether the synchronous commit landed. Unrelated keys in
+     * the same preferences file are left alone.
+     */
+    fun clearAll(): Boolean = synchronized(LOCK) {
+        val removes = HashSet<String>()
+        for (storedKey in kv.keys()) {
+            val separator = storedKey.lastIndexOf('_')
+            if (separator <= 0) continue
+            if (storedKey.substring(0, separator) !in KEYS) continue
+            if (storedKey.substring(separator + 1).toIntOrNull() == null) continue
+            removes.add(storedKey)
+        }
+        kv.transact(emptyMap(), removes)
+    }
+
     /** Drop every key for one widget when it is removed from the home screen. */
     fun remove(id: Int) {
         synchronized(LOCK) {
@@ -283,10 +413,28 @@ class WidgetStore internal constructor(private val kv: KeyValueStore) {
             current.origin == origin
     }
 
+    /**
+     * Decrypt a stored token value. `enc:v1:`-prefixed values go through
+     * [tokenCipher] (null on permanent decryption failure); anything else
+     * is a legacy plaintext token from an older build and reads as-is, so
+     * an upgrade never strands a configured widget.
+     */
+    private fun decodeToken(stored: String?): String? {
+        if (stored == null) return null
+        return if (stored.startsWith(ENCRYPTED_PREFIX)) {
+            tokenCipher.decrypt(stored.removePrefix(ENCRYPTED_PREFIX))
+        } else {
+            stored
+        }
+    }
+
     private fun key(name: String, id: Int) = "${name}_$id"
 
     companion object {
         const val PREFS_NAME = "portfoliarr_widget"
+
+        /** Prefix marking a token value encrypted by [TokenCipher]. */
+        const val ENCRYPTED_PREFIX = "enc:v1:"
 
         /** Guards every WidgetStore mutation (and the compare-half of each
          * conditional write). Reentrant: synchronized blocks may nest. */

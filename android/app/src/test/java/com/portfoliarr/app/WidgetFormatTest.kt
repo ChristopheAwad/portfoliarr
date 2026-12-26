@@ -211,6 +211,47 @@ class WidgetFormatTest {
     }
 
     @Test
+    fun valuesRoundingToZeroRenderUnsignedAndFlat() {
+        // -0.001 rounds to 0.00 at 2dp: no minus sign, flat/up colour.
+        assertEquals("0.00", WidgetFormat.formatMoney(-0.001))
+        assertEquals("+0.00", WidgetFormat.formatSignedMoney(-0.001))
+        assertEquals("+0.00 (+0.00%)", WidgetFormat.changeText(-0.001, -0.001))
+        assertTrue(WidgetFormat.isUp(-0.001))
+        assertEquals("0.00 CAD", WidgetFormat.valueWithCurrency(-0.001, "CAD"))
+        // -0.01 genuinely rounds below zero and stays down.
+        assertEquals("-0.01", WidgetFormat.formatMoney(-0.01))
+        assertFalse(WidgetFormat.isUp(-0.01))
+    }
+
+    @Test
+    fun percentSignComesFromThePercentItself() {
+        // Money sign and percent sign are independent: no "(+-..%)",
+        // no missing "+" when the money is down but the pct is up.
+        assertEquals("+10.00 (-5.00%)", WidgetFormat.changeText(10.0, -5.0))
+        assertEquals("-10.00 (+5.00%)", WidgetFormat.changeText(-10.0, 5.0))
+    }
+
+    @Test
+    fun nonFiniteInputsAreGuardedToZero() {
+        assertEquals("0.00", WidgetFormat.formatMoney(Double.NaN))
+        assertEquals("0.00", WidgetFormat.formatMoney(Double.POSITIVE_INFINITY))
+        assertEquals("0.00", WidgetFormat.formatMoney(Double.NEGATIVE_INFINITY))
+        assertEquals("+0.00", WidgetFormat.formatSignedMoney(Double.NaN))
+        assertEquals("+0.00", WidgetFormat.changeText(Double.NaN, null))
+        // A non-finite pct is dropped rather than printed.
+        assertEquals("+1.00", WidgetFormat.changeText(1.0, Double.NaN))
+        assertEquals("+1.00", WidgetFormat.changeText(1.0, Double.POSITIVE_INFINITY))
+    }
+
+    @Test
+    fun futureFetchedAtIsClampedToNow() {
+        val toronto = TimeZone.getTimeZone("America/Toronto")
+        val now = millisIn(toronto, 2026, Calendar.MARCH, 15, 14, 30)
+        val future = millisIn(toronto, 2026, Calendar.MARCH, 16, 9, 5)
+        assertEquals("14:30", WidgetFormat.ageText(future, now, toronto))
+    }
+
+    @Test
     fun ageTextIsEmptyWhenNothingWasFetched() {
         val toronto = TimeZone.getTimeZone("America/Toronto")
         val now = millisIn(toronto, 2026, Calendar.MARCH, 15, 14, 30)

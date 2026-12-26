@@ -45,6 +45,7 @@
             android:label="@string/widget_label">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.CONFIGURATION_CHANGED" />
                 <action android:name="com.portfoliarr.app.widget.action.REFRESH" />
             </intent-filter>
             <meta-data
@@ -75,6 +76,7 @@
             android:label="@string/widget_watchlist_label">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.CONFIGURATION_CHANGED" />
                 <action android:name="com.portfoliarr.app.widget.action.WATCHLIST_REFRESH" />
             </intent-filter>
             <meta-data
