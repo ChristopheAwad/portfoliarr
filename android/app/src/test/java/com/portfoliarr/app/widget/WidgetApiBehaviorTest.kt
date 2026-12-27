@@ -242,7 +242,7 @@ class WidgetApiBehaviorTest {
         }
 
         private fun finishLine(out: ByteArrayOutputStream): String {
-            var bytes = out.toByteArray(Charsets.US_ASCII)
+            var bytes = out.toByteArray()
             if (bytes.isNotEmpty() && bytes[bytes.size - 1] == '\r'.code.toByte()) {
                 bytes = bytes.copyOf(bytes.size - 1)
             }
