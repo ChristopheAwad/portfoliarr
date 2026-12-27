@@ -18,12 +18,15 @@
 import hashlib
 import json
 import sqlite3
+import time
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 import db
+import market_data
 import app as app_module
 from app import app
 from conftest import (CLIENT_USER_ID, main_portfolio_id, make_quote,
@@ -209,7 +212,13 @@ def test_widget_summary_empty_ledger(client, fake_market):
     token = create_token(client).get_json()["token"]
     res = client.get("/api/widget/summary", headers=auth(token))
     assert res.status_code == 200
-    assert res.get_json() == {
+    body = res.get_json()
+    served_at = body.pop("served_at")
+    stale = body.pop("stale")
+    assert isinstance(served_at, int) and not isinstance(served_at, bool)
+    assert abs(served_at - int(time.time())) <= 5
+    assert stale is False
+    assert body == {
         "portfolio_name": "Main",
         "currency": "CAD",
         "total_value": 0.0,
@@ -254,7 +263,38 @@ def test_widget_summary_matches_shared_fixture(client, fake_market):
     body = client.get("/api/widget/summary", headers=auth(token)).get_json()
     fixture = json.loads(
         (ROOT / "tests/fixtures/widget_summary.json").read_text())
+    # served_at/stale are dynamic freshness fields (H9): strip them here so
+    # the shared Android fixture stays byte-stable; their presence/types are
+    # asserted in test_widget_summary_empty_ledger / _serves_stale_and_fresh.
+    assert isinstance(body.pop("served_at"), int)
+    assert body.pop("stale") is False
+    # widget_summary.json stays byte-stable: it carries no dynamic fields.
+    assert "served_at" not in fixture and "stale" not in fixture
     assert body == fixture
+
+
+def test_widget_summary_unpriced_matches_shared_fixture(client, fake_market):
+    """tests/fixtures/widget_summary_unpriced.json is the exact body when
+    a held ticker has no quote ("CM" absent from the fake market): the
+    Android contract test asserts WidgetSummary.readPayload on it is null
+    (non-empty unpriced). served_at/stale are dynamic: their presence and
+    types are asserted, their epoch value is ignored."""
+    pid = main_portfolio_id()
+    db.add_transaction("CM", "2026-01-02", 100.0, 1.0, "USD", "BUY",
+                       1.2, portfolio_id=pid)
+    token = create_token(client).get_json()["token"]
+    body = client.get("/api/widget/summary", headers=auth(token)).get_json()
+    fixture = json.loads(
+        (ROOT / "tests/fixtures/widget_summary_unpriced.json").read_text())
+    for source in (body, fixture):
+        served_at = source.pop("served_at")
+        stale = source.pop("stale")
+        assert isinstance(served_at, int) and not isinstance(served_at, bool)
+        assert isinstance(stale, bool)
+    assert body == fixture
+    assert body["unpriced"] == ["CM"]
+    assert body["day_gain_pct"] is None
+    assert body["total_gain_pct"] is None
 
 
 def test_widget_summary_matches_portfolio_summary(client, fake_market):
@@ -593,3 +633,213 @@ def test_preferences_js_revoke_confirm_and_states():
     prefs = (ROOT / "templates/preferences.html").read_text()
     assert "Changing your password also disconnects all widgets." in prefs
     assert "Changing your password disconnects your phone widgets;" in prefs
+
+
+# ── H8/H9/L2 hardening ───────────────────────────────────────────────────
+
+def test_widget_summary_serves_stale_and_fresh_fields(client, fake_market,
+                                                     monkeypatch):
+    pid = main_portfolio_id()
+    db.add_transaction("AAPL", "2026-01-02", 100.0, 1.0, "CAD", "BUY",
+                       1.0, portfolio_id=pid)
+    seen_allow_stale = []
+
+    def q(symbol):
+        scope = app_module._stale_scope_var.get()
+        seen_allow_stale.append(
+            scope.get("allow_stale") if isinstance(scope, dict) else None)
+        if isinstance(scope, dict):
+            scope["served_stale"] = True
+        return make_quote(symbol, 110.0, 100.0, "CAD")
+
+    monkeypatch.setattr(app_module, "get_quote", q)
+    token = create_token(client).get_json()["token"]
+    body = client.get("/api/widget/summary", headers=auth(token)).get_json()
+    assert seen_allow_stale == [True], "widget routes must allow stale (SWR)"
+    assert body["stale"] is True
+    assert isinstance(body["served_at"], int)
+
+
+def test_widget_summary_upstream_deadline_marks_slow_unpriced(
+        client, fake_market, monkeypatch):
+    pid = main_portfolio_id()
+    db.add_transaction("SLOW", "2026-01-02", 100.0, 1.0, "CAD", "BUY",
+                       1.0, portfolio_id=pid)
+    db.add_transaction("AAPL", "2026-01-02", 100.0, 1.0, "CAD", "BUY",
+                       1.0, portfolio_id=pid)
+
+    def q(symbol):
+        if symbol == "SLOW":
+            time.sleep(2)
+        return make_quote(symbol, 110.0, 100.0, "CAD")
+
+    monkeypatch.setattr(app_module, "get_quote", q)
+    monkeypatch.setattr(app_module, "_UPSTREAM_DEADLINE_SECONDS", 0.2)
+    token = create_token(client).get_json()["token"]
+    started = time.monotonic()
+    res = client.get("/api/widget/summary", headers=auth(token))
+    elapsed = time.monotonic() - started
+    assert res.status_code == 200
+    assert elapsed < 1.5, "request thread must free at the deadline"
+    body = res.get_json()
+    assert body["unpriced"] == ["SLOW"]
+    assert body["total_value"] == pytest.approx(110.0)
+
+
+def test_widget_summary_fallback_fx_deadline_marks_slow_unpriced(
+        client, fake_market, monkeypatch):
+    """Regression: a CAD-stored tx whose quote reports USD was not
+    prefetched for FX, so the fallback live-FX fetch must still obey the
+    overall upstream deadline instead of blocking until it returns."""
+    pid = main_portfolio_id()
+    db.add_transaction("AAPL", "2026-01-02", 100.0, 1.0, "CAD", "BUY",
+                       1.0, portfolio_id=pid)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", 110.0, 100.0, "USD")
+
+    def slow_fx(base, target):
+        time.sleep(2)
+        return 1.4
+
+    monkeypatch.setattr(app_module, "get_fx_rate", slow_fx)
+    monkeypatch.setattr(app_module, "_UPSTREAM_DEADLINE_SECONDS", 0.2)
+    token = create_token(client).get_json()["token"]
+    started = time.monotonic()
+    res = client.get("/api/widget/summary", headers=auth(token))
+    elapsed = time.monotonic() - started
+    assert res.status_code == 200
+    assert elapsed < 1.5, "fallback FX fetch must free at the deadline"
+    body = res.get_json()
+    assert body["unpriced"] == ["AAPL"]
+    assert body["total_value"] == 0.0
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda q: q.update(price=float("inf"), change=float("inf")),
+    lambda q: q.update(change=float("nan")),
+    lambda q: q.update(price=float("nan"), change=float("nan")),
+], ids=["inf-price", "nan-change", "nan-price"])
+def test_widget_summary_nonfinite_quote_is_unpriced_not_infinity(
+        client, fake_market, mutate):
+    pid = main_portfolio_id()
+    db.add_transaction("AAPL", "2026-01-02", 100.0, 1.0, "CAD", "BUY",
+                       1.0, portfolio_id=pid)
+    quote = make_quote("AAPL", 110.0, 100.0, "CAD")
+    mutate(quote)
+    fake_market.quotes["AAPL"] = quote
+    token = create_token(client).get_json()["token"]
+    res = client.get("/api/widget/summary", headers=auth(token))
+    assert res.status_code == 200
+    assert "Infinity" not in res.get_data(as_text=True)
+    assert "NaN" not in res.get_data(as_text=True)
+    body = res.get_json()
+    assert body["unpriced"] == ["AAPL"]
+    assert body["total_value"] == 0.0
+
+
+def test_get_widget_token_orphan_user_fails_closed(client, fake_market,
+                                                   fresh_db):
+    plain = "orphan-token-abcdefghijklmnopqrstuvwxyz"
+    with sqlite3.connect(fresh_db) as conn:
+        conn.execute(
+            "INSERT INTO widget_tokens (user_id, portfolio_id, scope,"
+            " token_hash, created_at) VALUES (999, ?, 'portfolio', ?,"
+            " '2026-01-01T00:00:00+00:00')",
+            (main_portfolio_id(), token_hash(plain)))
+        conn.commit()
+    assert db.get_widget_token(token_hash(plain)) is None
+    assert client.get(
+        "/api/widget/summary", headers=auth(plain)).status_code == 401
+
+
+def test_create_widget_token_replace_scope_mismatch_refused(client):
+    created = create_token(client).get_json()
+    with pytest.raises(ValueError, match="replace_not_owned"):
+        db.create_widget_token(
+            CLIENT_USER_ID, None, token_hash("replaced-by-wrong-scope"),
+            "2026-01-01T00:00:00+00:00", scope="watchlist",
+            replace_token_id=created["id"])
+    # Original token survives the refused replace.
+    listed = client.get("/api/widget/tokens").get_json()
+    assert [item["id"] for item in listed] == [created["id"]]
+
+
+def test_replace_scope_mismatch_via_route_is_404(client):
+    created = create_token(client).get_json()
+    res = client.post("/api/widget/tokens", json={
+        "scope": "watchlist", "replace_token_id": created["id"]})
+    assert res.status_code == 404
+    assert res.get_json() == {"error": "token not found"}
+
+
+def test_create_widget_token_integrity_error_is_404_not_500(
+        client, monkeypatch):
+    def boom(*args, **kwargs):
+        raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+
+    monkeypatch.setattr(db, "create_widget_token", boom)
+    res = create_token(client)
+    assert res.status_code == 404
+    assert res.get_json() == {"error": "not found"}
+    assert res.headers.get("Cache-Control") == "no-store"
+
+
+def test_touch_future_last_used_refreshes(client, fake_market):
+    created = create_token(client).get_json()
+    token, token_id = created["token"], created["id"]
+    future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(
+        timespec="seconds")
+    db.touch_widget_token(token_id, future)
+    assert client.get(
+        "/api/widget/summary", headers=auth(token)).status_code == 200
+    assert db.get_widget_token(token_hash(token))["last_used_at"] != future
+
+
+def test_touch_runs_after_payload_computed(client, fake_market, monkeypatch):
+    token = create_token(client).get_json()["token"]
+    order = []
+    real_summary = app_module._portfolio_summary_data
+
+    def tracked_summary(portfolio_id, request_id):
+        order.append("summary")
+        return real_summary(portfolio_id, request_id)
+
+    def tracked_touch(token_id, used_at):
+        order.append("touch")
+
+    monkeypatch.setattr(app_module, "_portfolio_summary_data", tracked_summary)
+    monkeypatch.setattr(db, "touch_widget_token", tracked_touch)
+    res = client.get("/api/widget/summary", headers=auth(token))
+    assert res.status_code == 200
+    assert order == ["summary", "touch"]
+
+
+def test_market_data_single_flight_waiter_times_out(monkeypatch):
+    monkeypatch.setattr(
+        market_data, "_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS", 0.2)
+    stalled = Future()
+    with market_data._market_lock:
+        market_data._cache.pop("ZZWAIT1", None)
+        market_data._inflight_quotes["ZZWAIT1"] = stalled
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            market_data.get_quote("ZZWAIT1")
+        assert time.monotonic() - started < 1.5
+    finally:
+        with market_data._market_lock:
+            market_data._inflight_quotes.pop("ZZWAIT1", None)
+
+
+def test_preferences_js_rename_delete_and_load_guards():
+    js = (ROOT / "static/js/preferences.js").read_text()
+    rename = js.split('action === "rename"', 1)[1].split(
+        'action === "delete"', 1)[0]
+    assert "window.dispatchEvent" in rename
+    assert "portfoliarr:widgets-reload" in rename
+    delete = js.split('action === "delete"', 1)[1].split(
+        "document.addEventListener", 1)[0]
+    assert "window.dispatchEvent" in delete
+    assert "portfoliarr:widgets-reload" in delete
+    segment = js.split("manageWidgetTokens", 1)[1]
+    assert "loadSequence" in segment
+    assert "Array.isArray(tokens)" in segment

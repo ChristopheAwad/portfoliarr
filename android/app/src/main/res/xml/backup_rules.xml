@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Backup rules for API 31 and below (fullBackupContent). Excludes the
-     widget preferences file: it holds scoped widget tokens, which must
-     never leave this device in a cloud backup. -->
+     widget preferences file (scoped widget tokens) and the biometric
+     session preferences file (encrypted session cookie): neither must
+     ever leave this device in a cloud backup. -->
 <full-backup-content>
     <exclude domain="sharedpref" path="portfoliarr_widget.xml"/>
+    <exclude domain="sharedpref" path="portfoliarr_biometric.xml"/>
 </full-backup-content>

@@ -117,6 +117,7 @@ def test_widget_info_has_both_sizes():
         'android:configure="com.portfoliarr.app.widget.WidgetConfigActivity"',
         'android:initialLayout="@layout/widget_small"',
         'android:previewLayout="@layout/widget_preview_portfolio"',
+        'android:previewImage="@drawable/widget_preview_portfolio_img"',
         'xmlns:tools="http://schemas.android.com/tools"',
         'tools:targetApi="s"',
     ):
@@ -177,12 +178,57 @@ def test_layouts_have_required_ids():
                 f"{filename} must not carry {view_id}: its size bucket has " \
                 "no room for it (the renderer paints bucket ids only there)"
         message = _find_by_id(root, "widget_message")
-        assert _attr(message, "maxLines") == "2", \
-            f"{filename}: widget_message must wrap to at most 2 lines"
+        # SMALL gets 3 lines so widget_no_server does not clip at 2-cell
+        # width; the wider buckets keep 2.
+        expected_lines = "3" if filename == "widget_small.xml" else "2"
+        assert _attr(message, "maxLines") == expected_lines, \
+            f"{filename}: widget_message must wrap to at most " \
+            f"{expected_lines} lines"
         assert _attr(message, "singleLine") is None, \
             f"{filename}: widget_message must not be singleLine"
         _assert_tap_target(root, "widget_refresh_button", filename,
                            "@string/widget_refresh")
+
+
+def test_widget_value_has_own_row_and_total_is_weighted():
+    # MEDIUM/WIDE: widget_value is a direct child of the vertical content
+    # column (its own full-width row, above Day/Total) and widget_total
+    # is weighted 0dp so it can never squeeze its row neighbours. Every
+    # layout's content column is centre-gravity so content does not
+    # top-hug tall cells.
+    for filename in ("widget_small.xml", "widget_medium.xml",
+                     "widget_wide.xml", "widget_preview_portfolio.xml"):
+        root = _xml_root(f"{RES}/layout/{filename}")
+        parents = {child: parent for parent in root.iter()
+                   for child in parent}
+        column = next(
+            (el for el in root.iter()
+             if el.tag.rsplit("}", 1)[-1] == "LinearLayout"
+             and _attr(el, "orientation") == "vertical"
+             and _attr(el, "layout_weight") == "1"),
+            None)
+        assert column is not None, f"{filename} lacks a content column"
+        assert _attr(column, "gravity") == "center_vertical", \
+            f"{filename}: content column must centre content vertically"
+        if filename in ("widget_medium.xml", "widget_wide.xml"):
+            value = _find_by_id(root, "widget_value")
+            assert parents[value] is column, \
+                f"{filename}: widget_value must sit on its own row in " \
+                "the content column, not share a row with day/total"
+            assert _attr(value, "layout_width") == "match_parent", \
+                f"{filename}: widget_value must span the full row width"
+            total = _find_by_id(root, "widget_total")
+            assert _attr(total, "layout_width") == "0dp", \
+                f"{filename}: widget_total must be 0dp + weight, " \
+                "never wrap_content"
+            assert _attr(total, "layout_weight") is not None, \
+                f"{filename}: widget_total must carry a layout_weight"
+
+
+def test_pre_31_preview_image_drawable_exists():
+    drawable = _xml_root(f"{RES}/drawable/widget_preview_portfolio_img.xml")
+    assert drawable.tag.rsplit("}", 1)[-1] in ("shape", "layer-list", "vector"), \
+        "the pre-31 preview image must be a shape/vector drawable"
 
 
 # ── Config layouts: scrollable, announced, 48dp actions ──────────────────
@@ -301,17 +347,38 @@ def test_provider_schedules_periodic_work():
     assert "enqueueUniquePeriodicWork" in provider
     assert "30" in provider and "MINUTES" in provider, \
         "the roadmap fixes the refresh at about 30 minutes"
-    assert "ExistingPeriodicWorkPolicy.KEEP" in provider
+    assert "ExistingPeriodicWorkPolicy.UPDATE" in provider, \
+        "re-enabling/reconciling the widget must UPDATE the schedule " \
+        "so backoff/constraints changes take effect"
+    assert "ExistingPeriodicWorkPolicy.KEEP" not in provider
     assert "onDisabled" in provider and "cancelUniqueWork" in provider
+    assert "BackoffPolicy.EXPONENTIAL" in provider and \
+        "setBackoffCriteria" in provider, \
+        "both work builders must back off exponentially (5 minutes)"
 
 
 def test_provider_handles_refresh_action():
     provider = code(f"{WIDGET}/PortfolioWidgetProvider.kt")
     assert WIDGET_REFRESH_ACTION in provider
     assert "OneTimeWorkRequest" in provider
-    assert "ExistingWorkPolicy.KEEP" in provider, \
-        "immediate refresh must coalesce (KEEP), not cancel a running fetch"
-    assert "ExistingWorkPolicy.REPLACE" not in provider
+    assert "ExistingWorkPolicy.REPLACE" in provider, \
+        "a manual refresh tap must REPLACE queued immediate work so " \
+        "the tap always triggers a fresh fetch"
+    assert "ExistingWorkPolicy.KEEP" not in provider
+
+
+def test_provider_repaints_on_configuration_change():
+    provider = code(f"{WIDGET}/PortfolioWidgetProvider.kt")
+    assert "ACTION_CONFIGURATION_CHANGED" in provider and \
+        "repaintAll(context)" in provider, \
+        "a dark-mode flip must repaint from cache (no network fetch)"
+    assert "fun cancelAll(context: Context)" in provider
+    assert "fun repaintAll(context: Context)" in provider
+    renderer = code(f"{WIDGET}/WidgetRenderer.kt")
+    assert "OPTION_APPWIDGET_SIZES" in renderer and "SizeF" in renderer, \
+        "API 31+ must paint the launcher's reported sizes (RemoteViews map)"
+    assert "EXTRA_APPWIDGET_ID" in renderer, \
+        "the refresh PendingIntent must carry the widget id"
 
 
 def test_renderer_uses_widget_layout_buckets():
@@ -578,6 +645,12 @@ def test_org_json_is_a_test_only_dependency():
     assert "widgetFixturePath" in gradle, \
         "the JVM contract test must be handed the shared summary fixture"
     assert "widget_summary.json" in gradle
+    assert "widgetWatchlistFixturePath" in gradle, \
+        "the JVM watchlist contract test must be handed the shared fixture"
+    assert "widget_watchlist.json" in gradle
+    assert "widgetSummaryUnpricedFixturePath" in gradle, \
+        "the JVM unpriced contract test must be handed the shared fixture"
+    assert "widget_summary_unpriced.json" in gradle
 
 
 def test_new_jvm_suites_exist_and_stay_pure():
@@ -586,6 +659,9 @@ def test_new_jvm_suites_exist_and_stay_pure():
         "widget/WidgetStoreTest.kt",
         "widget/WatchlistPayloadTest.kt",
         "widget/WidgetSummaryContractTest.kt",
+        "widget/WatchlistPayloadContractTest.kt",
+        "widget/WidgetApiBehaviorTest.kt",
+        "widget/WidgetDecisionBehaviorTest.kt",
     ):
         suite_path = f"{TEST_SRC}/{rel}"
         assert (ROOT / suite_path).is_file(), f"{rel} is missing"

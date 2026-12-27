@@ -57,7 +57,9 @@ object WatchlistWidgetRenderer {
                 context, views, context.getString(R.string.widget_no_server))
             WidgetStatus.NO_TOKEN -> showMessage(
                 context, views, context.getString(R.string.widget_no_token))
-            WidgetStatus.NO_DATA -> showMessage(context, views, "—")
+            WidgetStatus.NO_DATA -> showMessage(
+                context, views,
+                context.getString(R.string.widget_prices_unavailable))
             WidgetStatus.READY -> try {
                 showData(context, views, widgetSnapshot, appWidgetId, payloadJson!!)
             } catch (e: Exception) {
@@ -144,6 +146,8 @@ object WatchlistWidgetRenderer {
         adapterIntent.data = Uri.parse(
             "portfoliarr://watchlist-widget/$appWidgetId")
         views.setRemoteAdapter(R.id.widget_watchlist_list, adapterIntent)
+        views.setPendingIntentTemplate(
+            R.id.widget_watchlist_list, openAppPending(context))
 
         val freshness = freshnessText(context, widgetSnapshot)
         views.setViewVisibility(R.id.widget_watchlist_asof, View.VISIBLE)
@@ -169,6 +173,7 @@ object WatchlistWidgetRenderer {
     private fun refreshPending(context: Context, appWidgetId: Int): PendingIntent {
         val intent = Intent(context, WatchlistWidgetProvider::class.java).apply {
             action = WatchlistWidgetProvider.ACTION_REFRESH
+            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
         }
         return PendingIntent.getBroadcast(
             context, appWidgetId, intent,

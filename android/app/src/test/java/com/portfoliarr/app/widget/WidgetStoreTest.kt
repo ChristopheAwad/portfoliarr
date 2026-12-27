@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Base64
 
 /**
  * JVM tests for WidgetStore's generation-guarded writes. The store sits
@@ -19,17 +20,37 @@ import org.junit.Test
  */
 class WidgetStoreTest {
 
-    private class FakeKeyValueStore : KeyValueStore {
+    private class FakeKeyValueStore(var commitFails: Boolean = false) : KeyValueStore {
         val map = HashMap<String, String>()
 
         override fun getString(key: String): String? = map[key]
 
-        override fun transact(puts: Map<String, String>, removes: Set<String>) {
+        override fun transact(puts: Map<String, String>, removes: Set<String>): Boolean {
+            if (commitFails) return false
             for (key in removes) map.remove(key)
             map.putAll(puts)
+            return true
         }
 
         override fun keys(): Set<String> = map.keys.toSet()
+    }
+
+    /** Deterministic JVM stand-in for the Keystore cipher: Base64 only. */
+    private class TestTokenCipher : TokenCipher {
+        override fun encrypt(plain: String): String =
+            Base64.getEncoder().encodeToString(plain.toByteArray(Charsets.UTF_8))
+
+        override fun decrypt(payload: String): String? = try {
+            String(Base64.getDecoder().decode(payload), Charsets.UTF_8)
+        } catch (e: IllegalArgumentException) {
+            null
+        }
+    }
+
+    /** Cipher that always refuses, to prove saveConfig never falls back to plaintext. */
+    private class FailingTokenCipher : TokenCipher {
+        override fun encrypt(plain: String): String? = null
+        override fun decrypt(payload: String): String? = null
     }
 
     private val originA = "http://192.168.1.10:9967"
@@ -37,7 +58,7 @@ class WidgetStoreTest {
 
     private fun storeWith(id: Int = 7): Pair<FakeKeyValueStore, WidgetStore> {
         val kv = FakeKeyValueStore()
-        return kv to WidgetStore(kv)
+        return kv to WidgetStore(kv, TestTokenCipher())
     }
 
     private fun configured(id: Int = 7): Pair<WidgetStore, WidgetStore.WidgetSnapshot> {
@@ -242,5 +263,95 @@ class WidgetStoreTest {
         assertEquals("{}", store.payload(7))
         assertEquals(1234L, store.fetchedAt(7))
         assertTrue(store.attemptFailed(7))
+    }
+
+    @Test
+    fun saveConfigStoresEncryptedTokenNotPlaintext() {
+        val (kv, store) = storeWith()
+        assertTrue(store.saveConfig(7, "tok-a-secret", 11, "Main", originA))
+        val raw = kv.getString("token_7")
+        assertTrue(raw!!.startsWith("enc:v1:"))
+        assertFalse(raw.contains("tok-a-secret"))
+        // And the snapshot transparently decrypts it back.
+        assertEquals("tok-a-secret", store.snapshot(7).token)
+    }
+
+    @Test
+    fun legacyPlaintextTokenStillReads() {
+        val (kv, store) = storeWith()
+        assertTrue(store.saveConfig(7, "tok-a", 11, "Main", originA))
+        // Simulate a value written by an older build, before encryption.
+        kv.map["token_7"] = "tok-legacy-plain"
+        assertEquals("tok-legacy-plain", store.snapshot(7).token)
+        assertEquals("tok-legacy-plain", store.token(7))
+    }
+
+    @Test
+    fun corruptCiphertextYieldsNullTokenWithoutCrashing() {
+        val (kv, store) = storeWith()
+        assertTrue(store.saveConfig(7, "tok-a", 11, "Main", originA))
+        kv.map["token_7"] = "enc:v1:!!!not-base64!!!"
+        assertNull(store.snapshot(7).token)
+    }
+
+    @Test
+    fun saveConfigReturnsFalseAndStoresNothingWhenCommitFails() {
+        val kv = FakeKeyValueStore(commitFails = true)
+        val store = WidgetStore(kv, TestTokenCipher())
+        assertFalse(store.saveConfig(7, "tok-a", 11, "Main", originA))
+        assertNull(kv.getString("token_7"))
+        assertEquals(0, store.snapshot(7).generation)
+        // Once commits work again, the same save lands.
+        kv.commitFails = false
+        assertTrue(store.saveConfig(7, "tok-a", 11, "Main", originA))
+        assertEquals("tok-a", store.snapshot(7).token)
+    }
+
+    @Test
+    fun saveConfigReturnsFalseWhenEncryptionUnavailable() {
+        val kv = FakeKeyValueStore()
+        val store = WidgetStore(kv, FailingTokenCipher())
+        assertFalse(store.saveConfig(7, "tok-a", 11, "Main", originA))
+        // No plaintext fallback: nothing was written at all.
+        assertTrue(kv.keys().isEmpty())
+    }
+
+    @Test
+    fun conditionalWritesPropagateCommitFailure() {
+        val (kv, store) = storeWith()
+        assertTrue(store.saveConfig(7, "tok-a", 11, "Main", originA))
+        val current = store.snapshot(7)
+        kv.commitFails = true
+        assertFalse(
+            store.saveResultIfCurrent(7, current.generation, "tok-a", originA, "{}", 1L)
+        )
+        assertFalse(store.markFailedIfCurrent(7, current.generation, "tok-a", originA))
+        assertNull(store.snapshot(7).payload)
+        assertFalse(store.snapshot(7).attemptFailed)
+    }
+
+    @Test
+    fun clearAllRemovesEveryWidgetKeyAtomically() {
+        val (kv, store) = storeWith()
+        assertTrue(store.saveConfig(3, "tok-3", 1, "Main", originA))
+        assertTrue(store.saveConfig(17, "tok-17", 2, "Main", originA))
+        assertTrue(store.saveResultIfCurrent(3, 1, "tok-3", originA, "{}", 1L))
+        kv.transact(mapOf("unrelated_key" to "keep"), emptySet())
+
+        assertTrue(store.clearAll())
+
+        assertEquals(emptySet<Int>(), store.storedWidgetIds())
+        assertNull(store.snapshot(3).token)
+        assertNull(store.snapshot(17).token)
+        assertEquals("keep", kv.getString("unrelated_key"))
+    }
+
+    @Test
+    fun clearAllReturnsFalseWhenCommitFails() {
+        val (kv, store) = storeWith()
+        assertTrue(store.saveConfig(7, "tok-a", 11, "Main", originA))
+        kv.commitFails = true
+        assertFalse(store.clearAll())
+        assertEquals("tok-a", store.snapshot(7).token)
     }
 }

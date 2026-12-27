@@ -192,7 +192,13 @@
             const name = await showPrompt({ title: `Rename ${portfolio.name}`,
                 message: "Enter a unique portfolio name (up to 60 characters).",
                 placeholder: portfolio.name, confirmLabel: "Rename" });
-            if (name !== null) await mutate(`/api/portfolios/${id}`, "PATCH", { name });
+            if (name !== null) {
+                const renamed = await mutate(`/api/portfolios/${id}`, "PATCH", { name });
+                if (renamed) {
+                    window.dispatchEvent(
+                        new CustomEvent("portfoliarr:widgets-reload"));
+                }
+            }
         } else if (action === "delete") {
             const name = await showPrompt({ title: `Delete ${portfolio.name}?`,
                 message: `Type ${portfolio.name} to delete this portfolio and ALL its transactions. This cannot be undone.`,
@@ -213,6 +219,8 @@
                         localStorage.removeItem(`portfoliarr_summary_v1:${userId}:${id}`);
                     } catch { /* best-effort */ }
                 }
+                window.dispatchEvent(
+                    new CustomEvent("portfoliarr:widgets-reload"));
             }
         }
     });
@@ -479,16 +487,18 @@
     }
 
     let firstLoad = true;
+    let loadSequence = 0;
 
     function render(tokens) {
+        const safeTokens = Array.isArray(tokens) ? tokens : [];
         list.replaceChildren();
-        if (!tokens.length) {
+        if (!safeTokens.length) {
             const empty = document.createElement("li");
             empty.textContent = "No widgets connected yet...";
             list.append(empty);
             return;
         }
-        for (const token of tokens) {
+        for (const token of safeTokens) {
             const row = document.createElement("li");
             row.dataset.id = token.id;
             // A watchlist token names no portfolio (#59); label it plainly.
@@ -515,6 +525,7 @@
     }
 
     async function load() {
+        const sequence = ++loadSequence;
         report("");
         if (firstLoad) {
             list.replaceChildren();
@@ -524,14 +535,18 @@
         }
         try {
             const response = await fetch("/api/widget/tokens");
+            if (sequence !== loadSequence) return;
             if (!response.ok) {
                 list.replaceChildren();
                 report(`Could not load widgets (HTTP ${response.status})`);
                 return;
             }
+            const tokens = await response.json();
+            if (sequence !== loadSequence) return;
             firstLoad = false;
-            render(await response.json());
+            render(Array.isArray(tokens) ? tokens : []);
         } catch {
+            if (sequence !== loadSequence) return;
             list.replaceChildren();
             report("Could not reach the server.");
         }

@@ -26,15 +26,24 @@ import java.io.IOException
  * Every write is a compare-and-write against the snapshot captured at the
  * start of the pass (generation + token + origin), so a reconnect or a
  * repointed server mid-flight drops the stale result. Widgets are painted
- * once before fetching and again at the end, whatever happened in between.
+ * once at the end of the pass, whatever happened in between (M15).
  */
 class WatchlistWidgetWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : Worker(appContext, params) {
 
-    /** One widget's identity at capture time: the compare key for writes. */
-    private data class Target(val id: Int, val generation: Int, val origin: String)
+    /** One widget's identity at capture time: the compare key for writes,
+     * plus its cached payload/freshness so an identical re-fetch can skip
+     * the write entirely (M15). */
+    private data class Target(
+        val id: Int,
+        val generation: Int,
+        val origin: String,
+        val payload: String?,
+        val fetchedAt: Long,
+        val attemptFailed: Boolean,
+    )
 
     override fun doWork(): Result {
         val context = applicationContext
@@ -43,21 +52,27 @@ class WatchlistWidgetWorker(
             ComponentName(context, WatchlistWidgetProvider::class.java))
         val store = WidgetStore(context)
 
-        // Drop state for widgets the launcher no longer hosts (both kinds),
-        // then paint from cache before any network work.
+        // Drop state for widgets the launcher no longer hosts (both kinds).
+        // Guarded on a non-empty active set: an empty list can mean a
+        // backup restore that has not run onRestored yet, and wiping every
+        // stored widget in that window would lose real configs (L5).
         val portfolioIds = manager.getAppWidgetIds(
             ComponentName(context, PortfolioWidgetProvider::class.java))
-        store.removeOrphans((portfolioIds + widgetIds).toSet())
-        for (appWidgetId in widgetIds) {
-            WatchlistWidgetRenderer.render(context, appWidgetId)
+        val activeIds = (portfolioIds + widgetIds).toSet()
+        if (activeIds.isNotEmpty()) {
+            store.removeOrphans(activeIds)
         }
+        // No pre-fetch repaint (M15): the finally below paints exactly once
+        // whatever happened, so a second identical paint here is pure cost.
 
         val serverUrl = context
             .getSharedPreferences("portfoliarr", Context.MODE_PRIVATE)
             .getString("server_url", null)
         if (serverUrl.isNullOrBlank() || !MainActivity.isAllowedUrl(serverUrl)) {
-            // Even with nowhere to fetch from, the widgets were just
-            // repainted above from stored state; return having painted.
+            // Nowhere to fetch from: paint the stored state once and stop.
+            for (appWidgetId in widgetIds) {
+                WatchlistWidgetRenderer.render(context, appWidgetId)
+            }
             return Result.success()
         }
         val origin = StartGate.normalizeOrigin(serverUrl)
@@ -74,6 +89,9 @@ class WatchlistWidgetWorker(
                     id = appWidgetId,
                     generation = widgetSnapshot.generation,
                     origin = widgetSnapshot.origin ?: origin,
+                    payload = widgetSnapshot.payload,
+                    fetchedAt = widgetSnapshot.fetchedAt,
+                    attemptFailed = widgetSnapshot.attemptFailed,
                 ))
         }
 
@@ -84,13 +102,53 @@ class WatchlistWidgetWorker(
                 try {
                     val payload = WidgetApi.fetchWatchlist(serverUrl, token)
                     val parsed = WatchlistPayload.parse(payload)
-                    if (parsed != null) {
-                        val fetchedAt = System.currentTimeMillis()
+                    // C1: a non-empty watchlist where EVERY quote failed is
+                    // a degraded attempt, not fresh data — caching it would
+                    // replace the last good prices with all-unavailable
+                    // rows stamped as fresh. An empty watchlist (no symbols
+                    // at all) and any payload passing isCacheable() (at
+                    // least one row with both price and currency) are
+                    // genuine results and cache normally.
+                    val degraded = parsed != null &&
+                        parsed.rows.isNotEmpty() &&
+                        parsed.rows.none { it.price != null }
+                    if (parsed != null && parsed.isCacheable()) {
+                        // Server served_at wins over the phone clock when
+                        // present, so freshness reflects server time.
+                        val fetchedAt = parsed.servedAtMs
+                            ?: System.currentTimeMillis()
                         for (target in targets) {
                             if (isStopped) return Result.success()
+                            // Identical payload + timestamp and the last
+                            // attempt already succeeded: skip the write
+                            // (M15). A stale-served payload still needs its
+                            // tint, so that case marks failed instead.
+                            val unchanged = target.payload == payload &&
+                                target.fetchedAt == fetchedAt &&
+                                !target.attemptFailed
+                            if (unchanged && !parsed.stale) continue
+                            if (unchanged && parsed.stale) {
+                                store.markFailedIfCurrent(
+                                    target.id, target.generation, token,
+                                    target.origin)
+                                continue
+                            }
                             store.saveResultIfCurrent(
                                 target.id, target.generation, token, target.origin,
                                 payload, fetchedAt)
+                            if (parsed.stale) {
+                                // Served from stale-while-revalidate cache:
+                                // keep the numbers, tint them stale.
+                                store.markFailedIfCurrent(
+                                    target.id, target.generation, token,
+                                    target.origin)
+                            }
+                        }
+                    } else if (degraded) {
+                        for (target in targets) {
+                            if (isStopped) return Result.success()
+                            store.markFailedIfCurrent(
+                                target.id, target.generation, token, target.origin)
                         }
                     } else {
                         for (target in targets) {

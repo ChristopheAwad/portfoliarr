@@ -1,5 +1,6 @@
 package com.portfoliarr.app.widget
 
+import java.math.BigDecimal
 import java.math.RoundingMode
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
@@ -38,16 +39,17 @@ enum class WidgetLayout { SMALL, MEDIUM, WIDE }
  * and its landscape twin do not swap layouts mid-resize.
  *
  * The sign rules mirror the web app's paintChange (static/js/common.js):
- * the sign comes from the MONEY value, never from the percentage, and zero
- * counts as up. That is what keeps the widget and the dashboard strip
- * reading the same way.
+ * the money sign comes from the MONEY value and the percent sign from the
+ * PERCENT value itself (never mixed, so "(+-1.00%)" cannot occur), and
+ * zero counts as up. That is what keeps the widget and the dashboard
+ * strip reading the same way.
  *
  * All decimals pin Locale.US symbols so grouping and the minus sign never
- * depend on the device locale. Negative zero is normalized at the entry of
- * every public format function (`-0.0` would otherwise print as "-0.00"
- * and read as a loss); tiny negative values such as -0.001 keep their sign
- * and may therefore still render as "-0.00" — that is deliberate, the value
- * really is below zero.
+ * depend on the device locale. Values that ROUND to 0.00 at 2dp (negative
+ * zero, and tiny values such as -0.001) are normalized to unsigned zero
+ * and count as flat/up, never "-0.00" in red. Non-finite inputs
+ * (NaN/Infinity from a malformed payload) are guarded to zero/dropped
+ * defensively instead of printing "NaN" or "∞" on the home screen.
  */
 object WidgetFormat {
 
@@ -104,36 +106,56 @@ object WidgetFormat {
         if (maxWidthDp > 0) maxWidthDp else minWidthDp
     }
 
-    fun formatMoney(value: Double): String {
-        val v = if (value == 0.0) 0.0 else value
-        return money().format(v)
+    /** Non-finite input becomes plain zero; exact -0.0 becomes +0.0. */
+    private fun sanitize(value: Double): Double =
+        if (!value.isFinite() || value == 0.0) 0.0 else value
+
+    /**
+     * True when [value] rounds to 0.00 at 2dp (e.g. -0.001, -0.0): such
+     * values display unsigned and flat/up. BigDecimal.valueOf uses the
+     * double's decimal string, matching DecimalFormat's HALF_UP at the
+     * tested boundaries (0.125 -> 0.13, 0.375 -> 0.38).
+     */
+    private fun roundsToZero(value: Double): Boolean {
+        val v = sanitize(value)
+        return BigDecimal.valueOf(v).setScale(2, RoundingMode.HALF_UP)
+            .compareTo(BigDecimal.ZERO) == 0
     }
 
+    /** [value] with the sign dropped when it rounds to 0.00 (or non-finite). */
+    private fun normalized(value: Double): Double {
+        val v = sanitize(value)
+        return if (roundsToZero(v)) 0.0 else v
+    }
+
+    fun formatMoney(value: Double): String = money().format(normalized(value))
+
     fun formatSignedMoney(value: Double): String {
-        val v = if (value == 0.0) 0.0 else value
+        val v = normalized(value)
         return (if (v >= 0) "+" else "") + formatMoney(v)
     }
 
-    fun valueWithCurrency(value: Double, currency: String): String {
-        val v = if (value == 0.0) 0.0 else value
-        return "${formatMoney(v)} $currency"
-    }
+    fun valueWithCurrency(value: Double, currency: String): String =
+        "${formatMoney(value)} $currency"
 
     /**
      * "+123.45 (+1.02%)" — the dollar amount always, the percentage only
-     * when a base exists (the server sends null otherwise). The percent's
-     * sign follows the dollar sign, matching the web.
+     * when a base exists (the server sends null otherwise). The money
+     * sign comes from the money value and the percent sign from the
+     * percent value itself, each after rounding-to-zero normalization.
+     * A non-finite percent is dropped, like a missing base.
      */
     fun changeText(value: Double, pct: Double?): String {
-        val v = if (value == 0.0) 0.0 else value
-        val sign = if (v >= 0) "+" else ""
-        val amount = formatSignedMoney(v)
-        if (pct == null) return amount
-        val p = if (pct == 0.0) 0.0 else pct
-        return "$amount ($sign${percent().format(p)}%)"
+        val amount = formatSignedMoney(value)
+        if (pct == null || !pct.isFinite()) return amount
+        val p = normalized(pct)
+        val pctText = percent().format(p)
+        val signedPct = if (p >= 0) "+$pctText" else pctText
+        return "$amount ($signedPct%)"
     }
 
-    fun isUp(value: Double): Boolean = value >= 0
+    /** Flat (rounds to 0.00) counts as up, matching the painted colour. */
+    fun isUp(value: Double): Boolean = normalized(value) >= 0
 
     fun formatAsOf(epochMillis: Long): String =
         formatAsOf(epochMillis, TimeZone.getDefault())
@@ -157,8 +179,10 @@ object WidgetFormat {
         timeZone: TimeZone = TimeZone.getDefault(),
     ): String {
         if (fetchedAtMillis <= 0L) return ""
+        // Device clock skew must never show a future "as of": clamp.
+        val effectiveFetchedAt = minOf(fetchedAtMillis, nowMillis)
         val fetched = Calendar.getInstance(timeZone, Locale.US).apply {
-            timeInMillis = fetchedAtMillis
+            timeInMillis = effectiveFetchedAt
         }
         val now = Calendar.getInstance(timeZone, Locale.US).apply {
             timeInMillis = nowMillis
@@ -166,7 +190,7 @@ object WidgetFormat {
         val sameDay = fetched.get(Calendar.YEAR) == now.get(Calendar.YEAR) &&
             fetched.get(Calendar.DAY_OF_YEAR) == now.get(Calendar.DAY_OF_YEAR)
         if (sameDay) {
-            return formatAsOf(fetchedAtMillis, timeZone)
+            return formatAsOf(effectiveFetchedAt, timeZone)
         }
         val yesterday = (now.clone() as Calendar).apply {
             add(Calendar.DAY_OF_YEAR, -1)
@@ -183,7 +207,7 @@ object WidgetFormat {
         }
         return SimpleDateFormat(pattern, Locale.US).apply {
             this.timeZone = timeZone
-        }.format(Date(fetchedAtMillis))
+        }.format(Date(effectiveFetchedAt))
     }
 
     fun status(

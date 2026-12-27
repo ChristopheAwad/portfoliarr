@@ -105,10 +105,11 @@ def test_watchlist_config_activity_exported():
 def test_watchlist_info_metadata():
     xml = source(f"{RES}/xml/widget_watchlist_info.xml")
     for attr in (
-        'android:minWidth="180dp"',
-        'android:minHeight="110dp"',
-        'android:minResizeWidth="180dp"',
-        'android:minResizeHeight="110dp"',
+        'android:minWidth="260dp"',
+        'android:minHeight="160dp"',
+        'android:minResizeWidth="260dp"',
+        'android:minResizeHeight="160dp"',
+        'android:previewImage="@drawable/widget_preview_watchlist_img"',
         'android:targetCellWidth="3"',
         'android:targetCellHeight="2"',
         'android:resizeMode="horizontal|vertical"',
@@ -141,9 +142,11 @@ def test_watchlist_main_layout_ids():
     assert any(_attr(el, "contentDescription") for el in button.iter()), \
         "widget_watchlist_refresh_button must carry a contentDescription"
     empty = _find_by_id(root, "widget_watchlist_empty")
-    assert _attr(empty, "maxLines") == "2", \
-        "widget_watchlist_empty must wrap to at most 2 lines"
+    assert _attr(empty, "maxLines") == "3", \
+        "widget_watchlist_empty must wrap to at most 3 lines"
     list_view = _find_by_id(root, "widget_watchlist_list")
+    assert _attr(list_view, "visibility") == "gone", \
+        "the watchlist list must start gone so it never flashes empty"
     assert list_view.tag.rsplit("}", 1)[-1] == "ListView"
     assert _attr(list_view, "scrollbars") == "vertical", \
         "the watchlist ListView must show vertical scrollbars"
@@ -170,6 +173,15 @@ def test_watchlist_item_layout_ids():
     price = _find_by_id(root, "watchlist_item_price")
     assert _attr(price, "textColor") == "@color/widget_text", \
         "the row price must use the main widget text color"
+    assert _attr(price, "textDirection") == "ltr", \
+        "the row price must stay left-to-right"
+    change = _find_by_id(root, "watchlist_item_change")
+    assert _attr(change, "minWidth") == "56dp", \
+        "the change column must reserve a fixed width so prices align"
+    assert _attr(change, "gravity") == "end", \
+        "the change column must right-align its text"
+    assert _attr(change, "textDirection") == "ltr", \
+        "the change text must stay left-to-right"
 
 
 def test_preview_layouts_exist():
@@ -188,12 +200,16 @@ def test_provider_schedules_and_notifies():
     assert "PeriodicWorkRequest" in provider
     assert "enqueueUniquePeriodicWork" in provider
     assert "30" in provider and "MINUTES" in provider
-    assert "ExistingPeriodicWorkPolicy.KEEP" in provider
+    assert "ExistingPeriodicWorkPolicy.UPDATE" in provider
+    assert "ExistingPeriodicWorkPolicy.KEEP" not in provider
+    assert "setBackoffCriteria" in provider and "BackoffPolicy.EXPONENTIAL" in provider
     assert "onDisabled" in provider and "cancelUniqueWork" in provider
     assert "OneTimeWorkRequest" in provider
-    assert "ExistingWorkPolicy.KEEP" in provider, \
-        "immediate refresh must coalesce (KEEP), not cancel a running fetch"
-    assert "ExistingWorkPolicy.REPLACE" not in provider
+    assert "ExistingWorkPolicy.REPLACE" in provider, \
+        "immediate refresh must replace a queued request"
+    assert "ExistingWorkPolicy.KEEP" not in provider
+    assert "fun cancelAll" in provider and "fun repaintAll" in provider
+    assert "ACTION_CONFIGURATION_CHANGED" in provider
     assert WATCHLIST_REFRESH_ACTION in provider
     assert "notifyAppWidgetViewDataChanged" in provider
     assert WATCHLIST_LIST_REF in provider
@@ -258,6 +274,31 @@ def test_watchlist_renderer_wires_refresh_button():
         r"setOnClickPendingIntent\(\s*R\.id\.widget_watchlist_refresh_button",
         renderer,
     ), "the 48dp watchlist refresh button must carry the refresh click"
+    assert "setPendingIntentTemplate" in renderer, \
+        "rows must open the app via the collection pending-intent template"
+    assert "R.id.widget_watchlist_list" in renderer
+    assert "widget_prices_unavailable" in renderer
+    assert 'showMessage(context, views, "—")' not in renderer
+    refresh = renderer[renderer.index("fun refreshPending"):]
+    assert "EXTRA_APPWIDGET_ID" in refresh
+
+
+def test_factory_row_taps_colors_and_loading():
+    factory = code(f"{WIDGET}/WatchlistWidgetFactory.kt")
+    assert factory.count("setOnClickFillInIntent") >= 3, \
+        "every row branch must set a fill-in intent so taps open the app"
+    assert "row.change ?: row.changePct" in factory
+    assert "View.GONE" in factory and "View.VISIBLE" in factory
+    for view_id in ("watchlist_item_symbol", "watchlist_item_price",
+                    "watchlist_item_change"):
+        assert f"R.id.{view_id}" in factory
+    assert factory.count("setTextColor") >= 9, \
+        "every branch must reset all three row text colors"
+
+
+def test_preview_image_drawable_exists():
+    drawable = source(f"{RES}/drawable/widget_preview_watchlist_img.xml")
+    assert drawable.strip(), "the API 24-30 preview drawable must not be empty"
 
 
 def test_factory_reads_only_cache():
@@ -304,6 +345,19 @@ def test_jvm_watchlist_suite_exists():
     assert "android." not in code(suite_path)
     for name in ("priceText", "changePercentText", "isUp"):
         assert name in suite, f"the JVM suite must cover {name}"
+
+
+def test_new_watchlist_jvm_suites_exist_and_stay_pure():
+    for rel in (
+        "widget/WatchlistPayloadContractTest.kt",
+        "widget/WidgetApiBehaviorTest.kt",
+        "widget/WidgetDecisionBehaviorTest.kt",
+        "widget/WidgetSummaryContractTest.kt",
+    ):
+        suite_path = f"{TEST_SRC}/{rel}"
+        assert (ROOT / suite_path).is_file(), f"{rel} is missing"
+        assert "android." not in code(suite_path), \
+            f"{rel} must run on a plain JVM (no android.* imports)"
 
 
 def test_no_secret_logging_in_watchlist_code():

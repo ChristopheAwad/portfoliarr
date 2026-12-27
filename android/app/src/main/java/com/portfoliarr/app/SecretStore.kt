@@ -35,7 +35,9 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import java.io.IOException
 import java.security.GeneralSecurityException
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -130,9 +132,15 @@ class SecretStore(context: Context) {
      * because there the record is exactly what cannot be used.
      */
     fun save(sessionValue: String, origin: String): Boolean {
-        val secretKey = obtainKey() ?: run {
-            clear()
-            return false
+        val secretKey = when (val result = obtainKey()) {
+            is ObtainKeyResult.Ok -> result.key
+            ObtainKeyResult.PermanentFailure -> {
+                clear()
+                return false
+            }
+            // Transient keystore unavailability: keep any previous record;
+            // a later save can still succeed once the keystore is back.
+            ObtainKeyResult.TransientFailure -> return false
         }
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -158,10 +166,15 @@ class SecretStore(context: Context) {
      *   * a half-written record (ciphertext without IV, and so on)
      *   * AEADBadTagException: the ciphertext was tampered with, or the key
      *     was regenerated
-     *   * the keystore is unavailable
+     *   * the key was permanently invalidated, or the stored Base64 is corrupt
      *
-     * In each case the unusable record is wiped, because leaving it in place
-     * would mean failing the same way on every future launch.
+     * Those permanent failures wipe the unusable record, because leaving it
+     * in place would mean failing the same way on every future launch.
+     *
+     * A TRANSIENT keystore failure (keystore unavailable right now) also
+     * returns null, but deliberately does NOT wipe the saved session: the
+     * record is probably still perfectly readable once the keystore is
+     * back, and signing the user out over a hiccup would be far worse.
      */
     fun load(): String? {
         val cipherText = prefs.getString(KEY_CIPHERTEXT, null) ?: return null
@@ -169,9 +182,13 @@ class SecretStore(context: Context) {
             clear()
             return null
         }
-        val secretKey = obtainKey() ?: run {
-            clear()
-            return null
+        val secretKey = when (val result = obtainKey()) {
+            is ObtainKeyResult.Ok -> result.key
+            ObtainKeyResult.PermanentFailure -> {
+                clear()
+                return null
+            }
+            ObtainKeyResult.TransientFailure -> return null
         }
         return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -182,14 +199,23 @@ class SecretStore(context: Context) {
             val plain = cipher.doFinal(decode(cipherText))
             String(plain, Charsets.UTF_8)
         } catch (e: AEADBadTagException) {
+            // Tampered ciphertext or regenerated key: permanently unusable.
             clear()
             null
-        } catch (e: GeneralSecurityException) {
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            clear()
+            null
+        } catch (e: InvalidKeyException) {
             clear()
             null
         } catch (e: IllegalArgumentException) {
             // Base64 in prefs was corrupted by something outside our control.
             clear()
+            null
+        } catch (e: GeneralSecurityException) {
+            // Transient keystore/cipher failure: keep the saved session.
+            null
+        } catch (e: IOException) {
             null
         }
     }
@@ -200,12 +226,14 @@ class SecretStore(context: Context) {
      * record unreadable.
      */
     fun clear() {
+        // commit(), not apply(): "Forget this phone" must be durable before
+        // the process can die, not whenever the async writer feels like it.
         prefs.edit()
             .remove(KEY_CIPHERTEXT)
             .remove(KEY_IV)
             .remove(KEY_ORIGIN)
             .remove(KEY_HASH)
-            .apply()
+            .commit()
         try {
             val keyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
             if (keyStore.containsAlias(KEY_ALIAS)) {
@@ -214,6 +242,8 @@ class SecretStore(context: Context) {
         } catch (e: GeneralSecurityException) {
             // Nothing useful to do: the ciphertext is already gone from prefs,
             // and a key we cannot delete will simply be replaced below.
+        } catch (e: IOException) {
+            // Same as above: keystore briefly unavailable while deleting.
         }
     }
 
@@ -231,19 +261,40 @@ class SecretStore(context: Context) {
      * ciphertext fails to decrypt instead of yielding garbage (see load()'s
      * AEADBadTagException path).
      */
-    private fun obtainKey(): SecretKey? = try {
+    /**
+     * Outcome of [obtainKey], so callers can tell a permanently unusable
+     * key (wipe the record) from a momentarily unavailable keystore (keep
+     * the record and simply try again later).
+     */
+    private sealed interface ObtainKeyResult {
+        data class Ok(val key: SecretKey) : ObtainKeyResult
+        object PermanentFailure : ObtainKeyResult
+        object TransientFailure : ObtainKeyResult
+    }
+
+    private fun obtainKey(): ObtainKeyResult = try {
         val keyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)
+        val key = (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)
             // The KeyGenerator registers the entry itself; see generateKey.
             ?: generateKey()
+        if (key != null) {
+            ObtainKeyResult.Ok(key)
+        } else {
+            ObtainKeyResult.TransientFailure
+        }
     } catch (e: KeyPermanentlyInvalidatedException) {
         // Not reachable for a key with no auth binding, but a keystore that
-        // refuses the existing key for any reason leaves us unable to read or
-        // write, so drop the record rather than failing on every launch.
-        clear()
-        null
+        // permanently refuses the existing key leaves us unable to read or
+        // write that record ever again, so the caller drops it rather than
+        // failing on every launch.
+        ObtainKeyResult.PermanentFailure
+    } catch (e: InvalidKeyException) {
+        ObtainKeyResult.PermanentFailure
     } catch (e: GeneralSecurityException) {
-        null
+        // Keystore unavailable / provider hiccup: transient, keep the record.
+        ObtainKeyResult.TransientFailure
+    } catch (e: IOException) {
+        ObtainKeyResult.TransientFailure
     }
 
     private fun generateKey(): SecretKey? {

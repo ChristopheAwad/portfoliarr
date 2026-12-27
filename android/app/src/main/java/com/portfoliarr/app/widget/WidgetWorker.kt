@@ -27,17 +27,25 @@ import java.io.IOException
  * Every write is a compare-and-write against the snapshot captured at the
  * start of the pass (generation + token + origin): if the user reconnected
  * or the server was repointed mid-flight, the stale result is dropped
- * instead of overwriting the newer config. Widgets are painted once before
- * fetching (so a frozen RemoteViews is never left showing stale chrome) and
- * again at the end, whatever happened in between.
+ * instead of overwriting the newer config. Widgets are painted once at the
+ * end of the pass, whatever happened in between (M15).
  */
 class WidgetWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : Worker(appContext, params) {
 
-    /** One widget's identity at capture time: the compare key for writes. */
-    private data class Target(val id: Int, val generation: Int, val origin: String)
+    /** One widget's identity at capture time: the compare key for writes,
+     * plus its cached payload/freshness so an identical re-fetch can skip
+     * the write entirely (M15). */
+    private data class Target(
+        val id: Int,
+        val generation: Int,
+        val origin: String,
+        val payload: String?,
+        val fetchedAt: Long,
+        val attemptFailed: Boolean,
+    )
 
     override fun doWork(): Result {
         val context = applicationContext
@@ -46,21 +54,27 @@ class WidgetWorker(
             ComponentName(context, PortfolioWidgetProvider::class.java))
         val store = WidgetStore(context)
 
-        // Drop state for widgets the launcher no longer hosts (both kinds),
-        // then paint from cache before any network work.
+        // Drop state for widgets the launcher no longer hosts (both kinds).
+        // Guarded on a non-empty active set: an empty list can mean a
+        // backup restore that has not run onRestored yet, and wiping every
+        // stored widget in that window would lose real configs (L5).
         val watchlistIds = manager.getAppWidgetIds(
             ComponentName(context, WatchlistWidgetProvider::class.java))
-        store.removeOrphans((widgetIds + watchlistIds).toSet())
-        for (appWidgetId in widgetIds) {
-            WidgetRenderer.render(context, appWidgetId)
+        val activeIds = (widgetIds + watchlistIds).toSet()
+        if (activeIds.isNotEmpty()) {
+            store.removeOrphans(activeIds)
         }
+        // No pre-fetch repaint (M15): the finally below paints exactly once
+        // whatever happened, so a second identical paint here is pure cost.
 
         val serverUrl = context
             .getSharedPreferences("portfoliarr", Context.MODE_PRIVATE)
             .getString("server_url", null)
         if (serverUrl.isNullOrBlank() || !MainActivity.isAllowedUrl(serverUrl)) {
-            // Even with nowhere to fetch from, the widgets were just
-            // repainted above from stored state; return having painted.
+            // Nowhere to fetch from: paint the stored state once and stop.
+            for (appWidgetId in widgetIds) {
+                WidgetRenderer.render(context, appWidgetId)
+            }
             return Result.success()
         }
         val origin = StartGate.normalizeOrigin(serverUrl)
@@ -77,6 +91,9 @@ class WidgetWorker(
                     id = appWidgetId,
                     generation = widgetSnapshot.generation,
                     origin = widgetSnapshot.origin ?: origin,
+                    payload = widgetSnapshot.payload,
+                    fetchedAt = widgetSnapshot.fetchedAt,
+                    attemptFailed = widgetSnapshot.attemptFailed,
                 ))
         }
 
@@ -88,12 +105,36 @@ class WidgetWorker(
                     val payload = WidgetApi.fetchSummary(serverUrl, token)
                     val summary = WidgetSummary.readPayload(payload)
                     if (summary != null) {
-                        val fetchedAt = System.currentTimeMillis()
+                        // Server served_at wins over the phone clock when
+                        // present, so freshness reflects server time.
+                        val fetchedAt = summary.servedAtMs
+                            ?: System.currentTimeMillis()
                         for (target in targets) {
                             if (isStopped) return Result.success()
+                            // Identical payload + timestamp and the last
+                            // attempt already succeeded: skip the write
+                            // (M15). A stale-served payload still needs its
+                            // tint, so that case marks failed instead.
+                            val unchanged = target.payload == payload &&
+                                target.fetchedAt == fetchedAt &&
+                                !target.attemptFailed
+                            if (unchanged && !summary.stale) continue
+                            if (unchanged && summary.stale) {
+                                store.markFailedIfCurrent(
+                                    target.id, target.generation, token,
+                                    target.origin)
+                                continue
+                            }
                             store.saveResultIfCurrent(
                                 target.id, target.generation, token, target.origin,
                                 payload, fetchedAt)
+                            if (summary.stale) {
+                                // Served from stale-while-revalidate cache:
+                                // keep the numbers, tint them stale.
+                                store.markFailedIfCurrent(
+                                    target.id, target.generation, token,
+                                    target.origin)
+                            }
                         }
                         val portfolioName = summary.portfolioName
                         if (portfolioName != null) {

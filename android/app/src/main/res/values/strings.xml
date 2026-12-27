@@ -71,6 +71,7 @@
     <string name="widget_asof_stale">stale %1$s</string>
     <string name="widget_a11y_day_vs_prev">Day change vs previous close</string>
     <string name="widget_a11y_portfolio">%1$s. %2$s %3$s. %4$s %5$s. %6$s</string>
+    <string name="widget_a11y_portfolio_named">%7$s. %1$s. %2$s %3$s. %4$s %5$s. %6$s</string>
     <string name="widget_a11y_watchlist">Watchlist. %1$d symbols. %2$s</string>
     <string name="widget_a11y_watchlist_one">Watchlist. 1 symbol. %1$s</string>
     <string name="widget_a11y_unavailable">%1$s. %2$s</string>

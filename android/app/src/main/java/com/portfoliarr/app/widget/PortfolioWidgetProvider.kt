@@ -2,9 +2,11 @@ package com.portfoliarr.app.widget
 
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
@@ -65,9 +67,7 @@ class PortfolioWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onDisabled(context: Context) {
-        val workManager = WorkManager.getInstance(context)
-        workManager.cancelUniqueWork(PERIODIC_WORK)
-        workManager.cancelUniqueWork(IMMEDIATE_WORK)
+        cancelAll(context)
     }
 
     override fun onRestored(
@@ -92,7 +92,13 @@ class PortfolioWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         if (intent.action == ACTION_REFRESH) {
+            // Manual tap: enqueue fresh work even if one is queued/running
+            // (REPLACE in refreshNow), regardless of any id extra carried.
             refreshNow(context)
+        } else if (intent.action == Intent.ACTION_CONFIGURATION_CHANGED) {
+            // Baked colours/text go stale on a dark-mode flip: repaint
+            // every instance from cache only, no network fetch.
+            repaintAll(context)
         }
     }
 
@@ -103,22 +109,43 @@ class PortfolioWidgetProvider : AppWidgetProvider() {
         private const val IMMEDIATE_WORK = "portfoliarr_widget_now"
         private const val PERIOD_MINUTES = 30L
 
+        /** Cancels both the periodic schedule and any queued manual refresh. */
+        @JvmStatic
+        fun cancelAll(context: Context) {
+            val workManager = WorkManager.getInstance(context)
+            workManager.cancelUniqueWork(PERIODIC_WORK)
+            workManager.cancelUniqueWork(IMMEDIATE_WORK)
+        }
+
+        /** Cache-only repaint of every hosted portfolio widget (no fetch). */
+        @JvmStatic
+        fun repaintAll(context: Context) {
+            val manager = AppWidgetManager.getInstance(context)
+            val component = ComponentName(context, PortfolioWidgetProvider::class.java)
+            for (appWidgetId in manager.getAppWidgetIds(component)) {
+                WidgetRenderer.render(context, appWidgetId)
+            }
+        }
+
         @JvmStatic
         fun refreshNow(context: Context) {
             val request = OneTimeWorkRequestBuilder<WidgetWorker>()
                 .setConstraints(networkConstraints())
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
-                IMMEDIATE_WORK, ExistingWorkPolicy.KEEP, request)
+                IMMEDIATE_WORK, ExistingWorkPolicy.REPLACE, request)
         }
 
-        private fun ensurePeriodic(context: Context) {
+        @JvmStatic
+        fun ensurePeriodic(context: Context) {
             val request = PeriodicWorkRequestBuilder<WidgetWorker>(
                 PERIOD_MINUTES, TimeUnit.MINUTES)
                 .setConstraints(networkConstraints())
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                PERIODIC_WORK, ExistingPeriodicWorkPolicy.KEEP, request)
+                PERIODIC_WORK, ExistingPeriodicWorkPolicy.UPDATE, request)
         }
 
         private fun networkConstraints() = Constraints.Builder()

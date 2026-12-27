@@ -373,8 +373,16 @@ class MainActivity : AppCompatActivity() {
             // the user straight back in. The stored secret therefore has to go
             // when the live cookie does, or tapping "Sign out" in the profile
             // menu would only last until the app was closed.
-            if (StartGate.isAuthPath(url) && secretStore.hasSecret()) {
-                secretStore.clear()
+            if (StartGate.isAuthPath(url)) {
+                if (secretStore.hasSecret()) {
+                    secretStore.clear()
+                }
+                // Signing out must also drop the widget tokens minted under
+                // this session, stop their refresh work, and repaint them
+                // into their connect state. This runs even when the
+                // biometric secret was already cleared, so a logout can
+                // never leave widget tokens behind.
+                SessionControl.clearWidgets(this)
             }
             // Anything else with no cookie is just the login page before a
             // first sign-in: leave any stored secret completely alone.

@@ -2,6 +2,7 @@ package com.portfoliarr.app.widget
 
 import android.app.Activity
 import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
@@ -15,6 +16,7 @@ import com.portfoliarr.app.R
 import com.portfoliarr.app.SecretStore
 import com.portfoliarr.app.StartGate
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The watchlist widget connect screen (#59).
@@ -43,6 +45,11 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
     private var serverUrl: String? = null
     private var cookieHeader: String? = null
 
+    // Set in onDestroy: a mint that finishes after the user backed out
+    // must not write its token (the placement is already cancelled) and
+    // must revoke the just-minted server token instead of orphaning it.
+    private val cancelled = AtomicBoolean(false)
+
     // Survives process death (rotation is handled by the manifest's
     // configChanges, so an in-flight mint is simply re-derived by the
     // initial path on recreation rather than preserved).
@@ -69,6 +76,18 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
             AppWidgetManager.INVALID_APPWIDGET_ID,
         )
         if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) {
+            finish()
+            return
+        }
+        // This screen is exported for the launcher's configure flow, so
+        // verify the id really belongs to THIS provider before spending a
+        // session minting a token for it: a forged/mismatched id finishes
+        // immediately (RESULT_CANCELED was already set above).
+        val widgetInfo = AppWidgetManager.getInstance(this)
+            .getAppWidgetInfo(appWidgetId)
+        if (widgetInfo?.provider !=
+            ComponentName(this, WatchlistWidgetProvider::class.java)
+        ) {
             finish()
             return
         }
@@ -120,6 +139,12 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
         outState.putBoolean(KEY_BUSY, busy)
         outState.putBoolean(KEY_BLOCKED, blocked)
         outState.putInt(KEY_BLOCKED_MESSAGE, blockedMessageRes)
+    }
+
+    override fun onDestroy() {
+        // Any mint still in flight checks this before writing its token.
+        cancelled.set(true)
+        super.onDestroy()
     }
 
     /**
@@ -215,31 +240,81 @@ class WatchlistWidgetConfigActivity : AppCompatActivity() {
         setBusy(true, R.string.widget_connecting)
         Thread {
             try {
-                val created = WidgetApi.createWatchlistToken(url, cookie, replaceId)
+                // A stale replace_token_id (revoked server-side, e.g. from
+                // Preferences) answers 404: retry ONCE without it instead
+                // of dead-ending the reconfigure.
+                val created = try {
+                    WidgetApi.createWatchlistToken(url, cookie, replaceId)
+                } catch (e: WidgetApi.ApiException) {
+                    if (e.code == 404 && replaceId != null) {
+                        WidgetApi.createWatchlistToken(url, cookie, null)
+                    } else {
+                        throw e
+                    }
+                }
+                // Cancelled mid-mint (backed out while the server answered):
+                // the placement is already RESULT_CANCELED, so writing the
+                // token would resurrect a widget that is not being placed.
+                // Revoke the mint best-effort so its server slot is not
+                // orphaned against the per-user cap.
+                val widgetStillExists = try {
+                    AppWidgetManager.getInstance(this)
+                        .getAppWidgetInfo(appWidgetId) != null
+                } catch (_: Exception) {
+                    false
+                }
+                if (cancelled.get() || isFinishing || isDestroyed ||
+                    !widgetStillExists
+                ) {
+                    try {
+                        WidgetApi.deleteToken(url, cookie, created.id)
+                    } catch (_: Exception) {
+                        // Best effort: the slot frees itself on revoke/expiry
+                        // of the row; never crash a dead screen's thread.
+                    }
+                } else {
                 // Persist on this background thread first: saveConfig commits
                 // synchronously, so the token is durable before the UI is
                 // told the connect succeeded.
-                WidgetStore(this).saveConfig(
+                val saved = WidgetStore(this).saveConfig(
                     appWidgetId,
                     created.token,
                     created.id,
                     "Watchlist",
                     StartGate.normalizeOrigin(url),
                 )
+                if (!saved) {
+                    // Encryption/commit failed: nothing was stored, so the
+                    // minted server token is an orphan — revoke it, then
+                    // fail loudly instead of losing the token silently.
+                    try {
+                        WidgetApi.deleteToken(url, cookie, created.id)
+                    } catch (_: Exception) {
+                        // Best effort, as above.
+                    }
+                    runOnUiThread {
+                        if (!cancelled.get() && !isFinishing && !isDestroyed) {
+                            showConnectFailed(R.string.widget_config_error)
+                        }
+                    }
+                } else {
                 runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
+                    if (!cancelled.get() && !isFinishing && !isDestroyed) {
                         // The system does NOT call onUpdate after a config
                         // screen closes; the first paint must be asked for.
                         // Paint the cleared cache now too: a coalesced KEEP
                         // refresh that already started only renders the ids
                         // it captured, so this closes the new-widget gap.
                         WatchlistWidgetRenderer.render(this, appWidgetId)
+                        WatchlistWidgetProvider.ensurePeriodic(this)
                         WatchlistWidgetProvider.refreshNow(this)
                         val result = Intent().putExtra(
                             AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
                         setResult(Activity.RESULT_OK, result)
                         finish()
                     }
+                }
+                }
                 }
             } catch (e: WidgetApi.UnauthorizedException) {
                 runOnUiThread {

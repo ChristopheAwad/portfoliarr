@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -273,12 +274,53 @@ def test_watchlist_bearer_returns_symbols_and_quotes(client, fake_market):
     assert quotes["AAPL"]["change_pct"] == pytest.approx(5.0)
 
 
+def test_watchlist_matches_shared_fixture(client, fake_market):
+    """tests/fixtures/widget_watchlist.json is the exact body the Android
+    JVM contract tests parse. Seeding the fixture's world (AAPL + SHOP.TO
+    priced, DEAD failed/omitted from quotes, filler symbols up to 201 so
+    truncated_count is 1) must reproduce it exactly. served_at/stale are
+    dynamic: presence/types asserted, epoch value ignored."""
+    symbols = (["AAPL", "DEAD", "SHOP.TO"]
+               + [f"S{i:03d}" for i in range(3, 201)])  # 201 total
+    for symbol in symbols:
+        db.add_symbol(symbol, CLIENT_USER_ID)
+    fake_market.quotes["AAPL"] = make_quote("AAPL", 105.0, 100.0, "USD")
+    fake_market.quotes["SHOP.TO"] = make_quote("SHOP.TO", 120.0, 118.0, "CAD")
+    # DEAD and the filler symbols are deliberately absent: DEAD proves a
+    # failed symbol is omitted from quotes but kept in symbols; the
+    # fillers only push the list past the 200 cap (truncated_count == 1).
+
+    token = create_watchlist_token(client).get_json()["token"]
+    body = client.get(
+        "/api/widget/watchlist", headers=auth(token)).get_json()
+    fixture = json.loads(
+        (ROOT / "tests/fixtures/widget_watchlist.json").read_text())
+    for source in (body, fixture):
+        served_at = source.pop("served_at")
+        stale = source.pop("stale")
+        assert isinstance(served_at, int) and not isinstance(served_at, bool)
+        assert isinstance(stale, bool)
+    assert body == fixture
+    assert body["truncated_count"] == 1
+    assert len(body["symbols"]) == 200
+    assert "DEAD" in body["symbols"]
+    assert [q["symbol"] for q in body["quotes"]] == ["AAPL", "SHOP.TO"]
+    assert body["quotes"][0]["previous_close"] == 100.0
+    assert body["quotes"][1]["previous_close"] == 118.0
+    assert all("name" not in q for q in body["quotes"])
+
+
 def test_watchlist_bearer_empty_is_200(client, fake_market):
     token = create_watchlist_token(client).get_json()["token"]
     res = client.get("/api/widget/watchlist", headers=auth(token))
     assert res.status_code == 200
-    assert res.get_json() == {
-        "symbols": [], "quotes": [], "truncated_count": 0}
+    body = res.get_json()
+    served_at = body.pop("served_at")
+    stale = body.pop("stale")
+    assert isinstance(served_at, int) and not isinstance(served_at, bool)
+    assert abs(served_at - int(time.time())) <= 5
+    assert stale is False
+    assert body == {"symbols": [], "quotes": [], "truncated_count": 0}
 
 
 def test_watchlist_bearer_omits_failed_symbols(client, fake_market):
@@ -405,9 +447,11 @@ def test_watchlist_bearer_exactly_200_not_truncated(client, fake_market):
 def test_watchlist_create_with_replace_at_cap(client):
     first_id = None
     for i in range(20):
+        # Replace must match scope (L2): seed watchlist-scope rows here.
         token_id = db.create_widget_token(
-            CLIENT_USER_ID, main_portfolio_id(),
-            token_hash(f"seed-wl-{i}"), "2026-01-01T00:00:00+00:00")
+            CLIENT_USER_ID, None,
+            token_hash(f"seed-wl-{i}"), "2026-01-01T00:00:00+00:00",
+            scope="watchlist")
         if first_id is None:
             first_id = token_id
     res = client.post("/api/widget/tokens", json={
@@ -468,3 +512,49 @@ def test_preferences_js_labels_watchlist_scope():
     assert "Watchlist" in segment
     assert "POST" not in segment
     assert "localStorage" not in segment
+
+
+# ── H8/H9 hardening (watchlist half) ─────────────────────────────────────
+
+def test_watchlist_bearer_serves_stale_and_fresh_fields(
+        client, fake_market, monkeypatch):
+    db.add_symbol("AAPL", CLIENT_USER_ID)
+    seen_allow_stale = []
+
+    def q(symbol):
+        scope = app_module._stale_scope_var.get()
+        seen_allow_stale.append(
+            scope.get("allow_stale") if isinstance(scope, dict) else None)
+        if isinstance(scope, dict):
+            scope["served_stale"] = True
+        return make_quote(symbol, 110.0, 100.0, "CAD")
+
+    monkeypatch.setattr(app_module, "get_quote", q)
+    token = create_watchlist_token(client).get_json()["token"]
+    body = client.get("/api/widget/watchlist", headers=auth(token)).get_json()
+    assert seen_allow_stale == [True]
+    assert body["stale"] is True
+    assert isinstance(body["served_at"], int)
+
+
+def test_watchlist_bearer_upstream_deadline_omits_slow_symbol(
+        client, fake_market, monkeypatch):
+    db.add_symbol("SLOW", CLIENT_USER_ID)
+    db.add_symbol("AAPL", CLIENT_USER_ID)
+
+    def q(symbol):
+        if symbol == "SLOW":
+            time.sleep(2)
+        return make_quote(symbol, 110.0, 100.0, "CAD")
+
+    monkeypatch.setattr(app_module, "get_quote", q)
+    monkeypatch.setattr(app_module, "_UPSTREAM_DEADLINE_SECONDS", 0.2)
+    token = create_watchlist_token(client).get_json()["token"]
+    started = time.monotonic()
+    res = client.get("/api/widget/watchlist", headers=auth(token))
+    elapsed = time.monotonic() - started
+    assert res.status_code == 200
+    assert elapsed < 1.5
+    body = res.get_json()
+    assert body["symbols"] == ["SLOW", "AAPL"]
+    assert [quote["symbol"] for quote in body["quotes"]] == ["AAPL"]

@@ -1,13 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Data extraction rules for API 31 and above. Excludes the widget
-     preferences file from both cloud backup and device-to-device
-     transfer: it holds scoped widget tokens, which must never leave
-     this device. -->
+     preferences file (scoped widget tokens) and the biometric session
+     preferences file (encrypted session cookie) from both cloud backup
+     and device-to-device transfer: neither must ever leave this device. -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="portfoliarr_widget.xml"/>
+        <exclude domain="sharedpref" path="portfoliarr_biometric.xml"/>
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="portfoliarr_widget.xml"/>
+        <exclude domain="sharedpref" path="portfoliarr_biometric.xml"/>
     </device-transfer>
 </data-extraction-rules>

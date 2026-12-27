@@ -25,7 +25,7 @@ from logging.config import dictConfig
 # collects their results — the portfolio-history route uses it to fetch
 # every ticker's Yahoo history at the same time instead of one after
 # another (I/O waits overlap; CPU work wouldn't).
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 
 # Import the Flask class (used to create the app), render_template (serves
@@ -73,6 +73,11 @@ import telemetry
 LEADING_TRIM_GRACE_DAYS = 7
 
 SLOW_REQUEST_MS = 2000
+# Overall wall-clock deadline for one upstream fan-out (portfolio summary /
+# watchlist quotes). Strictly below the Android widget's 15s socket timeout
+# so a stalled Yahoo fetch degrades per-symbol instead of timing out the
+# whole widget refresh.
+_UPSTREAM_DEADLINE_SECONDS = 12.0
 # One durable perf_summary block every N completed non-static requests.
 PERF_SUMMARY_EVERY = 200
 # The browser beacon is small by design: JSON object, <= 8 KB, <= 30 fetches.
@@ -188,6 +193,20 @@ def _submit(pool, fn, *args, **kwargs):
     return pool.submit(ctx.run, fn, *args, **kwargs)
 
 
+def _result_before_deadline(future, deadline):
+    """future.result() bounded by an absolute monotonic deadline.
+
+    A future that already finished (e.g. a fast symbol collected after a
+    slow one consumed the budget) returns its result regardless.
+    """
+    if future.done():
+        return future.result()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise FuturesTimeoutError("upstream deadline exceeded")
+    return future.result(timeout=remaining)
+
+
 def _fetch_live_fx():
     """Return (rate, error_type). Never raises; caller logs in main thread."""
     try:
@@ -248,9 +267,10 @@ def _inject_user_context():
 
 @app.before_request
 def _open_stale_serving_scope():
-    allow_stale = request.endpoint not in (
-        "widget_summary", "widget_watchlist") and request.path not in (
-        "/api/widget/summary", "/api/widget/watchlist")
+    # Widget routes allow stale too (bounded SWR, H9): a soft-stale cached
+    # quote serves immediately and refreshes in the background instead of
+    # blocking past the Android widget's 15s socket timeout.
+    allow_stale = True
     scope = None
     cm = None
     factory = getattr(market_data, "stale_serving_scope", None)
@@ -2874,20 +2894,37 @@ def _portfolio_summary_data(portfolio_id, request_id):
     live_rate = None
     _fx_error_summary = None
     _fx_prefetched_summary = False
+    _deadline = time.monotonic() + _UPSTREAM_DEADLINE_SECONDS
     if fetch_symbols or _fx_needed_summary:
         _workers = min(8, len(fetch_symbols) + (1 if _fx_needed_summary else 0))
-        with ThreadPoolExecutor(max_workers=max(1, _workers)) as pool:
+        pool = ThreadPoolExecutor(max_workers=max(1, _workers))
+        try:
             _fx_fut = _submit(pool, _fetch_live_fx) if _fx_needed_summary else None
             if _fx_needed_summary:
                 _fx_prefetched_summary = True
-            _futures = [_submit(pool, fetch_summary_quote, s) for s in fetch_symbols]
-            for _fut in _futures:
-                symbol, quote, error_type = _fut.result()
-                quotes[symbol] = quote
+            _futures = {
+                s: _submit(pool, fetch_summary_quote, s) for s in fetch_symbols}
+            for symbol, _fut in _futures.items():
+                try:
+                    _sym, quote, error_type = _result_before_deadline(
+                        _fut, _deadline)
+                except (TimeoutError, FuturesTimeoutError):
+                    quotes[symbol] = None
+                    quote_failures.append((symbol, "TimeoutError"))
+                    continue
+                quotes[_sym] = quote
                 if error_type is not None:
                     quote_failures.append((symbol, error_type))
             if _fx_fut is not None:
-                live_rate, _fx_error_summary = _fx_fut.result()
+                try:
+                    live_rate, _fx_error_summary = _result_before_deadline(
+                        _fx_fut, _deadline)
+                except (TimeoutError, FuturesTimeoutError):
+                    live_rate, _fx_error_summary = None, "TimeoutError"
+        finally:
+            # wait=False: a stalled worker must not hold this request thread
+            # past the deadline (the context-manager exit would block).
+            pool.shutdown(wait=False, cancel_futures=True)
     if _fx_prefetched_summary:
         _log_fx_degraded("portfolio_summary", request_id, _fx_error_summary)
 
@@ -2910,7 +2947,17 @@ def _portfolio_summary_data(portfolio_id, request_id):
     )
     if needs_live_rate and not _fx_prefetched_summary:
         # Quote currency differed from stored and was not prefetched.
-        live_rate, _fx_err = _fetch_live_fx()
+        # Bound by the same overall deadline as the main pool above.
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            _fx_fut = _submit(pool, _fetch_live_fx)
+            try:
+                live_rate, _fx_err = _result_before_deadline(
+                    _fx_fut, _deadline)
+            except (TimeoutError, FuturesTimeoutError):
+                live_rate, _fx_err = None, "TimeoutError"
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         _log_fx_degraded("portfolio_summary", request_id, _fx_err)
     elif needs_live_rate and _fx_prefetched_summary:
         pass  # never retry a failed prefetched FX call
@@ -2937,10 +2984,14 @@ def _portfolio_summary_data(portfolio_id, request_id):
             if unrated != 0.0 and not _usable_fx_rate(live_rate):
                 unpriced.append(symbol)
                 continue
-            cost_basis += (
+            flat_cost = (
                 cost_stored.get(symbol, 0.0)
                 + (unrated * live_rate if unrated else 0.0)
             )
+            if not math.isfinite(flat_cost):
+                unpriced.append(symbol)
+                continue
+            cost_basis += flat_cost
             continue
         if symbol in unsupported_tx_currency:
             # The transaction currency is the root cause whatever the
@@ -3006,9 +3057,32 @@ def _portfolio_summary_data(portfolio_id, request_id):
         # One value per ticker, computed ONCE: the headline total and the
         # donut's wedge must come from the same number, or a wedge could
         # disagree with the total it claims to be a fraction of.
-        position_value = held * quote["price"] * value_rate
+        try:
+            position_value = held * quote["price"] * value_rate
+            day_contribution = held * quote["change"] * value_rate
+        except (TypeError, ValueError):
+            position_value = day_contribution = float("nan")
+        cost_contribution = (
+            cost_stored.get(symbol, 0.0)
+            + (unrated * live_rate if unrated else 0.0)
+        )
+        # Defense-in-depth (L2): never let a non-finite quote/FX product
+        # reach the totals — Flask would emit invalid JSON Infinity/NaN.
+        if not (math.isfinite(position_value)
+                and math.isfinite(day_contribution)
+                and math.isfinite(cost_contribution)):
+            app.logger.warning(
+                "event=market_quote_nonfinite request_id=%s "
+                "operation=portfolio_summary symbol=%r",
+                request_id, symbol,
+            )
+            unpriced.append(symbol)
+            if held > FLAT_QTY_TOL:
+                allocation_excluded.append({"ticker": symbol,
+                                             "reason": "non-finite quote value"})
+            continue
         total_value += position_value
-        day_gain += held * quote["change"] * value_rate
+        day_gain += day_contribution
         # The donut's per-ticker slice, accumulated in the SAME pass (same
         # quotes, same rate — no refetch). LONG positions only: the donut
         # plots what you HOLD, and a short (net qty < 0 — the ledger's
@@ -3027,10 +3101,7 @@ def _portfolio_summary_data(portfolio_id, request_id):
                 holdings.append({"ticker": symbol, "value": alloc_value})
         # Cost: stored-rate amounts pass through; legacy unrated amounts
         # (USD rows with fx_rate NULL) convert at the live rate.
-        cost_basis += (
-            cost_stored.get(symbol, 0.0)
-            + (unrated * live_rate if unrated else 0.0)
-        )
+        cost_basis += cost_contribution
 
     unpriced.sort()  # stable, human-readable order for the tooltip
     allocation_excluded.sort(key=lambda e: e["ticker"])
@@ -3186,7 +3257,10 @@ def _touch_widget_token_safely(row):
         except ValueError:
             parsed = None
     if parsed is not None and parsed.tzinfo is not None:
-        if datetime.now(timezone.utc) - parsed < timedelta(hours=1):
+        age = datetime.now(timezone.utc) - parsed
+        # 0 <= age < 1h is fresh. A FUTURE timestamp (age < 0, e.g. clock
+        # skew) counts as stale too, so it refreshes instead of freezing.
+        if timedelta(0) <= age < timedelta(hours=1):
             return
     try:
         db.touch_widget_token(token_id, _now_iso_utc())
@@ -3196,8 +3270,21 @@ def _touch_widget_token_safely(row):
             getattr(g, "request_id", "none"), token_id)
 
 
+def _widget_freshness_fields():
+    """Additive H9 freshness fields for widget payloads: when served and
+    whether _stale_scope observed any stale cache hit during this request."""
+    scope = getattr(g, "_stale_scope", None) or _stale_scope_var.get()
+    stale = bool(scope.get("served_stale")) if isinstance(scope, dict) else False
+    return {"served_at": int(time.time()), "stale": stale}
+
+
 def _widget_create_error(exc):
     """Map db.create_widget_token's cap/replace refusals to HTTP."""
+    if isinstance(exc, sqlite3.IntegrityError):
+        # e.g. the portfolio was deleted between the ownership check and
+        # the insert (FK violation) — a 404, not a 500.
+        return _widget_no_store(
+            (jsonify({"error": "not found"}), 404))
     if str(exc) == "widget_token_cap":
         return _widget_no_store((jsonify({
             "error": "widget token limit reached;"
@@ -3265,7 +3352,7 @@ def widget_tokens_api():
             token_id = db.create_widget_token(
                 g.user["id"], None, _hash_widget_token(token), created_at,
                 scope="watchlist", replace_token_id=replace_token_id)
-        except ValueError as exc:
+        except (ValueError, sqlite3.IntegrityError) as exc:
             return _widget_create_error(exc)
         app.logger.info(
             "event=widget_token_created request_id=%s scope=watchlist"
@@ -3297,7 +3384,7 @@ def widget_tokens_api():
         token_id = db.create_widget_token(
             g.user["id"], portfolio["id"], _hash_widget_token(token),
             created_at, replace_token_id=replace_token_id)
-    except ValueError as exc:
+    except (ValueError, sqlite3.IntegrityError) as exc:
         return _widget_create_error(exc)
     # Audit without the credential: ids and the portfolio only.
     app.logger.info(
@@ -3357,9 +3444,8 @@ def widget_summary():
         return _widget_no_store(
             (jsonify({"error": "authentication required"}), 401))
 
-    _touch_widget_token_safely(row)
     data = _portfolio_summary_data(row["portfolio_id"], g.request_id)
-    return _widget_no_store(jsonify({
+    response = jsonify({
         "portfolio_name": row["portfolio_name"],
         "currency": data["currency"],
         "total_value": data["total_value"],
@@ -3368,7 +3454,13 @@ def widget_summary():
         "total_gain": data["total_gain"],
         "total_gain_pct": data["total_gain_pct"],
         "unpriced": data["unpriced"],
-    }))
+        **_widget_freshness_fields(),
+    })
+    # Touch runs after payload assembly, so it cannot delay computing the
+    # payload above; it still runs on this request thread, so a locked DB
+    # can add wait here.
+    _touch_widget_token_safely(row)
+    return _widget_no_store(response)
 
 
 @app.route("/api/widget/watchlist")
@@ -3391,9 +3483,14 @@ def widget_watchlist():
         return _widget_no_store(
             (jsonify({"error": "authentication required"}), 401))
 
+    payload = _watchlist_quotes_payload(
+        row["user_id"], g.request_id, "widget_watchlist", for_widget=True)
+    payload.update(_widget_freshness_fields())
+    response = jsonify(payload)
+    # Touch runs after payload assembly (see widget_summary): it cannot
+    # delay computing the payload, but it still runs on this thread.
     _touch_widget_token_safely(row)
-    return _widget_no_store(jsonify(_watchlist_quotes_payload(
-        row["user_id"], g.request_id, "widget_watchlist", for_widget=True)))
+    return _widget_no_store(response)
 
 
 # ---------------------------------------------------------------------------
@@ -4552,7 +4649,9 @@ def _watchlist_quotes_payload(user_id, request_id, operation, for_widget=False):
     quote_failures = []
     name_failures = []
     _tasks = len(symbols) if for_widget else len(symbols) * 2
-    with ThreadPoolExecutor(max_workers=min(8, _tasks)) as pool:
+    pool = ThreadPoolExecutor(max_workers=min(8, _tasks))
+    try:
+        _deadline = time.monotonic() + _UPSTREAM_DEADLINE_SECONDS
         _q_futs = {}
         _n_futs = {}
         for symbol in symbols:
@@ -4561,9 +4660,19 @@ def _watchlist_quotes_payload(user_id, request_id, operation, for_widget=False):
                 _n_futs[symbol] = _submit(pool, fetch_name_only, symbol)
         _name_results = {}
         for symbol, _nf in _n_futs.items():
-            _name_results[symbol] = _nf.result()
+            try:
+                _name_results[symbol] = _result_before_deadline(_nf, _deadline)
+            except (TimeoutError, FuturesTimeoutError):
+                _name_results[symbol] = (symbol, None, "TimeoutError")
         for symbol, _qf in _q_futs.items():
-            _sym, quote, quote_error = _qf.result()
+            try:
+                _sym, quote, quote_error = _result_before_deadline(
+                    _qf, _deadline)
+            except (TimeoutError, FuturesTimeoutError):
+                # Timed out: omit the symbol from quotes (widget) — the
+                # same degradation as any other quote failure.
+                quote_failures.append((symbol, "TimeoutError"))
+                continue
             if quote_error is not None:
                 quote_failures.append((_sym, quote_error))
                 continue
@@ -4575,6 +4684,8 @@ def _watchlist_quotes_payload(user_id, request_id, operation, for_widget=False):
                 else:
                     quote["name"] = name_value
             quotes_map[_sym] = quote
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     _log_aggregate_degradation(
         "market_quotes_degraded", operation, len(symbols), len(quotes_map),

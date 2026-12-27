@@ -13,8 +13,35 @@ import android.content.SharedPreferences
  */
 interface KeyValueStore {
     fun getString(key: String): String?
-    fun transact(puts: Map<String, String>, removes: Set<String>)
+
+    /**
+     * Apply [puts] and [removes] as one batch. Returns whether the write
+     * landed durably (the synchronous `commit()` result), so callers can
+     * tell the user a save failed instead of silently losing it.
+     */
+    fun transact(puts: Map<String, String>, removes: Set<String>): Boolean
     fun keys(): Set<String>
+}
+
+/**
+ * Plain in-memory [KeyValueStore] for JVM tests and previews.
+ *
+ * [commitFails] simulates a failed synchronous commit: [transact] then
+ * applies nothing and returns false, exactly like a disk-full commit.
+ */
+class InMemoryKeyValueStore(var commitFails: Boolean = false) : KeyValueStore {
+    private val map = HashMap<String, String>()
+
+    override fun getString(key: String): String? = map[key]
+
+    override fun transact(puts: Map<String, String>, removes: Set<String>): Boolean {
+        if (commitFails) return false
+        for (key in removes) map.remove(key)
+        map.putAll(puts)
+        return true
+    }
+
+    override fun keys(): Set<String> = map.keys.toSet()
 }
 
 /**
@@ -38,7 +65,7 @@ class SharedPreferencesKeyValueStore(
             else -> value.toString()
         }
 
-    override fun transact(puts: Map<String, String>, removes: Set<String>) {
+    override fun transact(puts: Map<String, String>, removes: Set<String>): Boolean {
         val editor = prefs.edit()
         for ((key, value) in puts) {
             editor.putString(key, value)
@@ -46,7 +73,7 @@ class SharedPreferencesKeyValueStore(
         for (key in removes) {
             editor.remove(key)
         }
-        editor.commit()
+        return editor.commit()
     }
 
     override fun keys(): Set<String> = HashSet(prefs.all.keys)

@@ -90,6 +90,17 @@ android {
                 rootProject.projectDir.parentFile
                     .resolve("tests/fixtures/widget_summary.json").absolutePath,
             )
+            it.systemProperty(
+                "widgetWatchlistFixturePath",
+                rootProject.projectDir.parentFile
+                    .resolve("tests/fixtures/widget_watchlist.json").absolutePath,
+            )
+            it.systemProperty(
+                "widgetSummaryUnpricedFixturePath",
+                rootProject.projectDir.parentFile
+                    .resolve("tests/fixtures/widget_summary_unpriced.json")
+                    .absolutePath,
+            )
         }
     }
 }

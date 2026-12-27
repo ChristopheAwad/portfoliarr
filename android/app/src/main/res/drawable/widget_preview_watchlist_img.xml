@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Static preview image for the widget picker on API 24-30, where
+     previewLayout (API 31+) is unavailable. Mirrors the watchlist header
+     and three ticker rows with simple bars; never inflated by RemoteViews. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="260dp"
+    android:height="160dp"
+    android:viewportWidth="260"
+    android:viewportHeight="160">
+    <path
+        android:fillColor="@color/widget_bg"
+        android:pathData="M0,0h260v160h-260z" />
+    <path
+        android:fillColor="@color/widget_border"
+        android:pathData="M0,158h260v2h-260z" />
+    <!-- Header title bar -->
+    <path
+        android:fillColor="@color/widget_text"
+        android:pathData="M14,16h72v10h-72z" />
+    <!-- As-of bar -->
+    <path
+        android:fillColor="@color/widget_text_muted"
+        android:pathData="M96,18h52v6h-52z" />
+    <!-- Refresh square -->
+    <path
+        android:fillColor="@color/widget_text_muted"
+        android:pathData="M226,10h22v22h-22z" />
+    <!-- Row dividers and ticker bars -->
+    <path
+        android:fillColor="@color/widget_border"
+        android:pathData="M14,52h232v1h-232z" />
+    <path
+        android:fillColor="@color/widget_text"
+        android:pathData="M14,66h36v10h-36z" />
+    <path
+        android:fillColor="@color/widget_text"
+        android:pathData="M188,68h34v6h-34z" />
+    <path
+        android:fillColor="@color/widget_up"
+        android:pathData="M230,66h16v10h-16z" />
+    <path
+        android:fillColor="@color/widget_border"
+        android:pathData="M14,92h232v1h-232z" />
+    <path
+        android:fillColor="@color/widget_text"
+        android:pathData="M14,106h36v10h-36z" />
+    <path
+        android:fillColor="@color/widget_text"
+        android:pathData="M188,108h34v6h-34z" />
+    <path
+        android:fillColor="@color/widget_up"
+        android:pathData="M230,106h16v10h-16z" />
+    <path
+        android:fillColor="@color/widget_border"
+        android:pathData="M14,132h232v1h-232z" />
+    <path
+        android:fillColor="@color/widget_text"
+        android:pathData="M14,146h36v10h-36z" />
+    <path
+        android:fillColor="@color/widget_text"
+        android:pathData="M188,148h34v6h-34z" />
+    <path
+        android:fillColor="@color/widget_down"
+        android:pathData="M230,146h16v10h-16z" />
+</vector>

@@ -65,7 +65,13 @@ class SettingsActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            // Save and return to main
+            // Save and return to main. Capture the change first: widget
+            // tokens minted for the old origin are dormant once repointed,
+            // and purging them here (rather than leaving them to be
+            // ignored forever) is what keeps the widget store honest.
+            val urlChanged = !savedUrl.isNullOrBlank() &&
+                StartGate.normalizeOrigin(savedUrl) !=
+                    StartGate.normalizeOrigin(url)
             prefs.edit().putString("server_url", url).apply()
 
             // A stored secret belongs to the server it was captured from. If
@@ -75,6 +81,9 @@ class SettingsActivity : AppCompatActivity() {
                 secretStore.secretOrigin() != StartGate.normalizeOrigin(url)
             ) {
                 secretStore.clear()
+            }
+            if (urlChanged) {
+                SessionControl.clearWidgets(this)
             }
 
             // Restart MainActivity so it picks up the new URL

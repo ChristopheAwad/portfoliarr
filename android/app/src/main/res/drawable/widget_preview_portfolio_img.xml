@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Pre-API-31 picker artwork (android:previewImage): the system cannot
+     inflate previewLayout before API 31, so this shape stands in for the
+     widget card there. Mirrors widget_background's rounded card. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <corners android:radius="16dp" />
+    <stroke
+        android:width="1dp"
+        android:color="@color/widget_border" />
+    <solid android:color="@color/widget_bg" />
+</shape>
