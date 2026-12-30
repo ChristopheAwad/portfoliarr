@@ -259,6 +259,19 @@ _financials_cache = {}
 _EVENTS_TTL = 86400
 _events_cache = {}
 
+# ── Ticker search cache — navbar suggestions + WS listing resolver ──
+# {(norm_query, max_results): {"hits": list, "fetched_at": epoch}}
+# Searches are user-typed but repeat often (typing, reopen, WS retries), so
+# a bounded 5-minute cache keeps repeated lookups instant without serving
+# stale listings for long. Successes-only (including a valid empty answer);
+# failures are never stored. When full, the oldest key is evicted.
+_SEARCH_TTL_SECONDS = 300
+_SEARCH_CACHE_MAX_ENTRIES = 500
+_search_cache = {}
+# In-flight coordination: {(norm_query, max_results): Future}. Same rule as
+# the other single-flight maps: held only while one fetch runs, never a cache.
+_inflight_search = {}
+
 
 def clear_profile_cache():
     """Empty the profile cache — test isolation's escape hatch.
@@ -291,6 +304,8 @@ def clear_market_caches():
         _events_cache.clear()
         _volume_cache.clear()
         _inflight_volume.clear()
+        _search_cache.clear()
+        _inflight_search.clear()
         # In-flight entries should be empty between tests already (no market
         # operation is active at fixture time); clearing keeps stale state
         # from leaking across tests if a test left one behind.
@@ -1976,20 +1991,96 @@ def get_price_on(symbol, date_iso):
     return price
 
 
+def _call_yf_search(query, max_results):
+    """Call yf.Search with slim payload flags, falling back to the plain
+    signature when a fake or older yfinance does not accept the flags."""
+    try:
+        search = yf.Search(
+            query,
+            max_results=max_results,
+            news_count=0,
+            lists_count=0,
+            include_cb=False,
+            include_nav_links=False,
+            include_research=False,
+        )
+    except TypeError:
+        search = yf.Search(query, max_results=max_results)
+    return search.quotes or []
+
+
 def _search_raw(query, max_results):
     """Run one Yahoo search and record its duration. Returns raw hit dicts.
 
     Shared by the navbar's search and the WS importer's listing resolver;
     both need the same yf.Search call and perf metric, but different fields.
+    Successful answers (including an empty list) are cached for
+    _SEARCH_TTL_SECONDS under a normalized (query, max_results) key, bounded
+    to _SEARCH_CACHE_MAX_ENTRIES; failures are never cached. Concurrent
+    uncached callers for one key share a single Yahoo call via single-flight
+    deduplication. Callers get shallow copies so cached dicts cannot be
+    mutated.
     """
     started = time.perf_counter()
+    key = (str(query).strip().casefold(), int(max_results))
+
+    with _market_lock:
+        entry = _search_cache.get(key)
+        if entry is not None and (
+                time.time() - entry["fetched_at"]) < _SEARCH_TTL_SECONDS:
+            cached_hits = [dict(h) for h in entry["hits"]]
+            cache_hit = True
+            waiter = None
+        else:
+            cache_hit = False
+            cached_hits = None
+            waiter = _inflight_search.get(key)
+            if waiter is None:
+                future = Future()
+                _inflight_search[key] = future
+                start_epoch = _cache_epoch
+
+    if cache_hit:
+        perf.record("market.search",
+                    (time.perf_counter() - started) * 1000, cache="hit")
+        return cached_hits
+
+    if waiter is not None:
+        hits = waiter.result(timeout=_SINGLE_FLIGHT_WAIT_TIMEOUT_SECONDS)
+        perf.record("market.search",
+                    (time.perf_counter() - started) * 1000, cache="wait")
+        return [dict(h) for h in hits]
+
     try:
-        hits = yf.Search(query, max_results=max_results).quotes
-    except Exception:
-        perf.record("market.search", (time.perf_counter() - started) * 1000)
+        hits = _call_yf_search(query, max_results)
+        with _market_lock:
+            if _cache_epoch == start_epoch and \
+                    _inflight_search.get(key) is future:
+                if key not in _search_cache and \
+                        len(_search_cache) >= _SEARCH_CACHE_MAX_ENTRIES:
+                    del _search_cache[next(iter(_search_cache))]
+                _search_cache[key] = {
+                    "hits": [dict(h) for h in hits],
+                    "fetched_at": time.time(),
+                }
+            if _inflight_search.get(key) is future:
+                del _inflight_search[key]
+    except BaseException as exc:
+        # Remove the failed call before waking waiters so a retry starts a
+        # fresh fetch instead of joining the failed Future, and never cache
+        # the exception (successes-only rule).
+        with _market_lock:
+            if _inflight_search.get(key) is future:
+                del _inflight_search[key]
+        future.set_exception(exc)
+        perf.record("market.search",
+                    (time.perf_counter() - started) * 1000, cache="miss")
         raise
-    perf.record("market.search", (time.perf_counter() - started) * 1000)
-    return hits or []
+
+    future.set_result(hits)
+    perf.record("market.search",
+                (time.perf_counter() - started) * 1000, cache="miss")
+    return [dict(h) for h in hits]
 
 
 def search_tickers(query, limit=8):
@@ -2010,9 +2101,10 @@ def search_tickers(query, limit=8):
         type      "Equity", "ETF", "Index", "Cryptocurrency" — lets the
                   dropdown badge what kind of thing each hit is
 
-    No cache, on purpose: searches are user-typed and effectively unique,
-    so a cache would almost never hit —
-    unlike quotes (same symbol every 60s) or names (never change).
+    Successful answers are cached for five minutes in a bounded cache
+    (normalized by trimmed, case-folded query and limit), and concurrent
+    identical misses share one Yahoo search via single-flight
+    deduplication in `_search_raw`. Failures are never cached.
 
     Returns [] when nothing matches — a normal state, not an error.
     Raises on network failure — the boundary rule: this layer reports,

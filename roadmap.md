@@ -999,6 +999,7 @@ Already has a rework trigger in `project-brief.md`. A dict with 30s TTL keyed by
 
 **Files:** `market_data.py` (new cache dict + TTL check)
 **Depends on:** Nothing
+**Status:** in progress
 
 ---
 

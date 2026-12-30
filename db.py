@@ -765,6 +765,88 @@ def clear_market_metadata():
         return False
 
 
+# Human-readable labels for Yahoo's quote_type values. Unknown values pass
+# through unchanged so the search UI can still display them.
+_QUOTE_TYPE_LABELS = {
+    "EQUITY": "Equity",
+    "ETF": "ETF",
+    "INDEX": "Index",
+    "CRYPTOCURRENCY": "Cryptocurrency",
+    "MUTUALFUND": "Mutual Fund",
+    "CURRENCY": "Currency",
+    "FUTURE": "Futures",
+}
+
+
+def get_known_tickers(user_id, limit=200, metadata_max_age_seconds=7 * 24 * 3600):
+    """Return distinct tickers from a user's watchlist and portfolios'
+    transactions, enriched with fresh cached names/types from market_metadata.
+    Strictly scoped to `user_id`.
+    """
+    if not user_id or limit <= 0:
+        return []
+    cutoff = time.time() - metadata_max_age_seconds
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            WITH user_symbols AS (
+                SELECT symbol FROM watchlist WHERE user_id = ?
+                UNION
+                SELECT t.ticker AS symbol
+                FROM transactions t
+                JOIN portfolios p ON p.id = t.portfolio_id
+                WHERE p.user_id = ?
+            )
+            SELECT u.symbol,
+                   CASE WHEN n.updated_at >= ? THEN n.value_json ELSE NULL END AS name_json,
+                   CASE WHEN pr.updated_at >= ? THEN pr.value_json ELSE NULL END AS profile_json
+            FROM user_symbols u
+            LEFT JOIN market_metadata n
+                ON n.kind = 'name' AND n.symbol = u.symbol
+            LEFT JOIN market_metadata pr
+                ON pr.kind IN ('profile', 'base_profile')
+                AND pr.symbol = u.symbol
+                AND pr.kind = (
+                    SELECT p2.kind FROM market_metadata p2
+                    WHERE p2.symbol = u.symbol
+                      AND p2.kind IN ('profile', 'base_profile')
+                    ORDER BY CASE WHEN p2.updated_at >= ? THEN 0 ELSE 1 END,
+                             CASE p2.kind WHEN 'base_profile' THEN 0 ELSE 1 END
+                    LIMIT 1
+                )
+            ORDER BY u.symbol ASC
+            LIMIT ?
+            """,
+            (user_id, user_id, cutoff, cutoff, cutoff, int(limit)),
+        ).fetchall()
+    results = []
+    for symbol, name_json, profile_json in rows:
+        name = None
+        if name_json:
+            try:
+                parsed = json.loads(name_json)
+                if isinstance(parsed, str) and parsed.strip():
+                    name = parsed.strip()
+            except Exception:
+                pass
+        sec_type = None
+        if profile_json:
+            try:
+                profile = json.loads(profile_json)
+                raw_type = profile.get("quote_type") if isinstance(profile, dict) else None
+                if isinstance(raw_type, str) and raw_type.strip():
+                    sec_type = _QUOTE_TYPE_LABELS.get(raw_type.strip().upper(), raw_type.strip())
+            except Exception:
+                pass
+        results.append({
+            "symbol": symbol,
+            "name": name,
+            "exchange": None,
+            "type": sec_type,
+        })
+    return results
+
+
 # ---------------------------------------------------------------------------
 # USERS — the auth spine. Hashing is ROUTE policy (werkzeug lives there);
 # these functions store and look up the finished hash. get_user deliberately

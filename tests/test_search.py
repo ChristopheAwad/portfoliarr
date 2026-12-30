@@ -15,9 +15,14 @@
 #   - a dead Yahoo search is 503 ("it's me, not you") — search is an
 #     entry point, so its failure degrades the dropdown, never the page
 
+import json
+import re
+
 import pytest
 
 import app as app_module
+import db
+from conftest import CLIENT_USER_ID, seed_user
 
 
 @pytest.fixture
@@ -92,3 +97,86 @@ def test_search_failure_returns_503(client, fake_search):
     res = client.get("/api/search?q=apple")
     assert res.status_code == 503
     assert "unavailable" in res.get_json()["error"]
+
+
+# ── Embedded known tickers ────────────────────────────────────────────
+
+def _embedded_known_tickers(html):
+    match = re.search(
+        r'<script id="initial-known-tickers" type="application/json">(.*?)</script>',
+        html,
+        re.S,
+    )
+    assert match is not None
+    return json.loads(match.group(1))
+
+
+def _add_transaction(ticker, portfolio_id):
+    db.add_transaction(
+        ticker, "2026-01-02", 10.0, 1.0, "USD", "BUY", 1.0,
+        portfolio_id=portfolio_id,
+    )
+
+
+def test_embedded_known_tickers_signed_in(client):
+    """A signed-in page embeds the user's watchlist and ledger symbols."""
+    main_id = db.get_portfolios(CLIENT_USER_ID)[0]["id"]
+    db.add_symbol("AAPL", CLIENT_USER_ID)
+    _add_transaction("MSFT", main_id)
+    db.set_market_metadata("name", "AAPL", "Apple Inc.")
+    db.set_market_metadata("profile", "AAPL", {"quote_type": "EQUITY"})
+
+    html = client.get("/").get_data(as_text=True)
+    tickers = _embedded_known_tickers(html)
+    by_symbol = {item["symbol"]: item for item in tickers}
+    assert set(by_symbol) == {"AAPL", "MSFT"}
+    assert by_symbol["AAPL"] == {
+        "symbol": "AAPL",
+        "name": "Apple Inc.",
+        "exchange": None,
+        "type": "Equity",
+    }
+    for item in tickers:
+        assert set(item) == {"symbol", "name", "exchange", "type"}
+
+
+def test_embedded_known_tickers_absent_signed_out(fresh_db):
+    web = app_module.app.test_client()
+    html = web.get("/auth/login").get_data(as_text=True)
+    assert "initial-known-tickers" not in html
+
+
+def test_embedded_known_tickers_scoped_to_current_user(client, fresh_db):
+    """User A's page never includes tickers that belong only to User B."""
+    user_b = seed_user("other")
+    other_main = db.get_portfolios(user_b)[0]["id"]
+    db.add_symbol("BONLY", user_b)
+    _add_transaction("LEDGERB", other_main)
+    db.add_symbol("AONLY", CLIENT_USER_ID)
+
+    html = client.get("/").get_data(as_text=True)
+    symbols = [item["symbol"] for item in _embedded_known_tickers(html)]
+    assert symbols == ["AONLY"]
+    assert "BONLY" not in html
+    assert "LEDGERB" not in html
+
+
+def test_embedded_known_tickers_failure_keeps_page_and_portfolios(
+        client, monkeypatch):
+    """A ticker lookup failure degrades to [] and keeps initial-portfolios."""
+    def boom(user_id):
+        raise RuntimeError("known tickers unavailable")
+
+    monkeypatch.setattr(db, "get_known_tickers", boom)
+    res = client.get("/")
+    assert res.status_code == 200
+    html = res.get_data(as_text=True)
+    assert _embedded_known_tickers(html) == []
+    assert 'id="initial-portfolios"' in html
+    match = re.search(
+        r'<script id="initial-portfolios" type="application/json">(.*?)</script>',
+        html,
+        re.S,
+    )
+    assert match is not None
+    assert json.loads(match.group(1))[0]["name"] == "Main"
