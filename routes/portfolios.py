@@ -120,6 +120,43 @@ def _portfolio_summary_data(portfolio_id, request_id):
     caller has already resolved WHICH portfolio this is (the session hook
     or a widget token); this helper makes no ownership decision and logs
     under the caller's request id.
+
+    No parameters: the ledger decides WHAT is held; live quotes decide
+    what it's worth; the live USDCAD rate converts it. Shape of the reply:
+        total_value     Σ net_qty × live price × rate (priced tickers)
+        day_gain        Σ net_qty × quote.change × rate (today's move)
+        day_gain_pct    day_gain ÷ yesterday's value (null if no base)
+        total_gain      total_value − cost_basis (realized + unrealized)
+        total_gain_pct  total_gain ÷ cost_basis (null if no base)
+        cost_basis      Σ (±price × qty + fee) × tx fx — buys paid
+                        minus sells recouped, each at ITS day's rate
+        unpriced        tickers excluded from ALL sums: quote failed, FX
+                        unavailable for a USD holding, or a currency the
+                        CAD display doesn't support. A FLAT ticker (net
+                        qty ~0) needs no quote and is NOT unpriced: its
+                        realized cost still feeds cost_basis/total_gain —
+                        unless its transactions are in an unsupported
+                        currency, or its unrated USD cost has no live FX
+        currency        "CAD" — declared so the frontend can label it
+        holdings        the allocation donut's By Ticker slice: one
+                        {ticker, value, weight} per priced ticker with a
+                        NET-LONG position and a usable positive CAD value,
+                        sorted value-DESCENDING; weight is value ÷ (sum of
+                        the usable long values), so the wedges close the
+                        circle; a short (net qty < 0) counts in total_value
+                        but gets NO wedge (it's a bet against, not an
+                        allocation); [] when nothing is priced, held long,
+                        or held at all
+        allocation_coverage
+                        {priced_value, classified_weight, unknown_weight,
+                        not_applicable_weight} for the Ticker view: the same
+                        CAD base the other allocation views use. Ticker is
+                        always fully classified, so the last three are
+                        1/0/0 when the base is positive and null at zero.
+        allocation_excluded
+                        one {ticker, reason} per open LONG without a usable
+                        CAD value. Flat/short positions are never listed;
+                        the headline `unpriced` list keeps its old meaning.
     """
     import app as _app_mod
     # The ledger is the source of truth for what is held. Order doesn't
@@ -455,7 +492,27 @@ def portfolio_summary():
 # ---------------------------------------------------------------------------
 
 def portfolio_realized():
-    """Return one row per SELL with its realized CAD result, newest first."""
+    """Return one row per SELL with its realized CAD result, newest first.
+
+    Shape of the reply:
+        currency        "CAD" — declared so the frontend can label it
+        total_realized  the fold's full realized sum in CAD — including
+                        short-cover gains no row carries. null when ANY
+                        row is degraded (never a partial sum).
+        rows[]          newest-first, one per SELL transaction:
+            id               the SELL transaction's id
+            ticker / name    identity (name null when Yahoo can't say)
+            transaction_date the SELL's date
+            qty              shares sold (the FULL sell, even when only
+                             part was covered)
+            currency         the security's native currency
+            price            native sell price
+            avg_cost         native average cost of the covered shares
+            avg_cost_fx      fx-weighted average CAD rate of those shares
+            realized         CAD gain (proceeds − basis); null = degraded
+            realized_pct     realized ÷ basis × 100; null when basis ≤ 0
+            degraded         null, or a human-readable reason
+    """
     import app as _app_mod
     include_names, _err = _app_mod._parse_bool_param(
         request.args.get("include_names"), "include_names")
