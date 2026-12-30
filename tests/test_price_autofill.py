@@ -30,11 +30,14 @@ def _read(relpath: str) -> str:
 # ---------------------------------------------------------------------------
 
 def test_app_registers_quote_route():
-    """app.py must register the lightweight quote route the prefill calls."""
-    src = _read("app.py")
-    assert '@app.route("/api/quote/<symbol>")' in src, (
-        "app.py must register GET /api/quote/<symbol> for the price prefill"
+    """The app must register the lightweight quote route the prefill calls."""
+    from app import app as flask_app
+    rules = {rule.rule: rule for rule in flask_app.url_map.iter_rules()}
+    assert "/api/quote/<symbol>" in rules, (
+        "app must register GET /api/quote/<symbol> for the price prefill"
     )
+    assert rules["/api/quote/<symbol>"].endpoint == "quote"
+    assert "GET" in rules["/api/quote/<symbol>"].methods
 
 
 # ---------------------------------------------------------------------------
