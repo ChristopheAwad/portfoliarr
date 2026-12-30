@@ -1116,6 +1116,9 @@ function setupTickerSuggestions(inputEl, resultsEl, onPick, options = {}) {
             // runSearch will paint).
             if (inputEl.value.trim() !== query) return;
 
+            if (!payload || !Array.isArray(payload.results)) {
+                throw new Error("Invalid search payload");
+            }
             cacheSet(query, payload.results);
             renderSearchResults(
                 resultsEl,

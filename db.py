@@ -810,13 +810,14 @@ def get_known_tickers(user_id, limit=200, metadata_max_age_seconds=7 * 24 * 3600
                     SELECT p2.kind FROM market_metadata p2
                     WHERE p2.symbol = u.symbol
                       AND p2.kind IN ('profile', 'base_profile')
-                    ORDER BY CASE p2.kind WHEN 'base_profile' THEN 0 ELSE 1 END
+                    ORDER BY CASE WHEN p2.updated_at >= ? THEN 0 ELSE 1 END,
+                             CASE p2.kind WHEN 'base_profile' THEN 0 ELSE 1 END
                     LIMIT 1
                 )
             ORDER BY u.symbol ASC
             LIMIT ?
             """,
-            (user_id, user_id, cutoff, cutoff, int(limit)),
+            (user_id, user_id, cutoff, cutoff, cutoff, int(limit)),
         ).fetchall()
     results = []
     for symbol, name_json, profile_json in rows:
