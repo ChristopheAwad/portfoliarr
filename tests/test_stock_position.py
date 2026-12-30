@@ -187,10 +187,10 @@ def test_gain_pct_null_when_cost_fully_recovered(client, fake_market):
 
 
 def test_source_contracts():
-    app_src = pathlib.Path("app.py").read_text()
+    market_src = pathlib.Path("routes/market.py").read_text()
     html = pathlib.Path("templates/stock.html").read_text()
     js = pathlib.Path("static/js/stock.js").read_text()
-    assert "/api/portfolio/position" in app_src
+    assert "/api/portfolio/position" in market_src
     assert "position-card" in html
     assert "refreshPosition" in js
     assert "portfolio_id" in js

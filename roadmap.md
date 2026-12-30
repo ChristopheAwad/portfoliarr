@@ -835,6 +835,16 @@ instant first paint with full 401/logout/delete/prune cleanup.
 
 ---
 
+### 70. Split `app.py` into Smaller Domain Modules
+Split the 7,117-line `app.py` monolith into 10 focused domain modules (`routes/auth.py`, `routes/telemetry_routes.py`, `routes/portfolios.py`, `routes/charts.py`, `routes/allocation.py`, `routes/widgets.py`, `routes/ledger.py`, `routes/imports.py`, `routes/market.py`, and `cli.py`) while keeping `app.py` under 1,000 lines as the WSGI/CLI entry point and backward-compatible import surface. Every route preserves its exact URL, HTTP method list, and unprefixed Flask endpoint name via `register_routes(flask_app)` and dynamic `_app_mod` lookups so existing monkeypatches and contracts stay intact.
+
+**Effort:** 1 day
+**Files:** `app.py`, `cli.py`, `routes/__init__.py`, `routes/auth.py`, `routes/telemetry_routes.py`, `routes/portfolios.py`, `routes/charts.py`, `routes/allocation.py`, `routes/widgets.py`, `routes/ledger.py`, `routes/imports.py`, `routes/market.py`, `tests/test_app_modules.py`, `tests/test_price_autofill.py`, `tests/test_stock_position.py`
+**Depends on:** Nothing
+**Status:** in progress
+
+---
+
 ### 9. Dashboard Period Return Readout
 Add a quiet, period-aware return directly above the dashboard chart while
 keeping the header's live `Today` and cost-based `Total` facts unchanged. Use
@@ -1096,6 +1106,7 @@ Tier 2.5:
   67. WS Import Format ───────────────── depends on #31 (shipped)
   68. Import Preview Financial Summary ── depends on #31 (shipped)
   69. Ledger Page Load Performance ───── depends on #64 (shipped)
+  70. Split app.py into Domain Modules ─ independent
 
 Tier 3 (all independent):
   11. Search Caching ──────────────────┐
@@ -1167,6 +1178,7 @@ For maximum compounding value:
 67. **WS Import Format** → paste Wealthsimple sentences; the resolver maps the bare ticker to one Yahoo listing from the fund name
 68. **Import Preview Financial Summary** → the preview shows the CAD cost basis the valid rows add before anything is imported
 69. **Ledger Page Load Performance** → skip closed-position quotes, serve compact summaries with lazy ticker details, skip collapsed closed-sales names, and paint a cached snapshot immediately
+70. **Split `app.py` into Smaller Domain Modules** → split the monolith into 10 domain modules so parallel work causes fewer merge conflicts without changing routes or contracts
 47. **Database Backup and Restore** → a copy of the whole ledger you can put back
 11. **Search Caching** → resilience
 12. **Stats Caching** → performance
