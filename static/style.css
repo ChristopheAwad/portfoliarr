@@ -654,6 +654,51 @@ a.logo { text-decoration: none; color: var(--text-primary); }
     white-space: nowrap;
 }
 
+.search-row > div:first-child {
+    min-width: 0;
+    flex: 1;
+}
+
+.search-watch-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: color 150ms ease, background-color 150ms ease;
+}
+
+.search-watch-btn:hover {
+    background-color: var(--bg-inset);
+    color: var(--text-primary);
+}
+
+.search-watch-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--focus-ring);
+}
+
+.search-watch-btn:disabled {
+    opacity: 0.5;
+    cursor: wait;
+}
+
+.search-watch-btn.is-watched {
+    color: var(--accent);
+}
+
+.search-watch-btn.is-watched svg {
+    fill: currentColor;
+}
+
 /* The "No matches" / "Search unavailable" status line. */
 .search-empty {
     padding: 10px 14px;

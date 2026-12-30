@@ -951,8 +951,9 @@ second click removes it. No page navigation, no stock-page round trip, and
 rows you already watch show a filled star from the existing watchlist cache.
 
 **Effort:** less than 1 day
-**Files:** `static/js/main.js`, `templates/index.html`, `static/style.css`,
+**Files:** `static/js/common.js`, `static/js/main.js`, `static/style.css`,
 `tests/test_search_star_ui.py`
+**Status:** in progress
 
 ---
 
