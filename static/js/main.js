@@ -262,6 +262,12 @@ function setupMarketTabs() {
 const watchlistEl = document.querySelector("#watchlist");
 const addTickerBtn = document.querySelector("#add-ticker-btn");
 
+// Symbols currently in the watchlist, uppercase, so search-result stars can
+// reflect state without waiting for a separate request.
+let watchedSymbols = new Set();
+// Symbols with an in-flight add/remove so rapid clicks do not double-fire.
+const pendingWatchToggles = new Set();
+
 // Replace the list's contents with one message row (used for the empty
 // watchlist and for "the backend is unreachable" states).
 function setWatchlistMessage(text) {
@@ -387,6 +393,11 @@ async function refreshWatchlist() {
         // of truth), "quotes" = successes only for this cycle.
         const payload = await response.json();
 
+        watchedSymbols = new Set(
+            (payload.symbols || []).map((s) => String(s).trim().toUpperCase())
+        );
+        syncSearchWatchStars();
+
         renderWatchlistRows(payload.symbols);
         for (const quote of payload.quotes) updateWatchRow(quote);
 
@@ -500,6 +511,112 @@ watchlistEl.addEventListener("click", (event) => {
     if (!row) return; // click landed on the list itself
     window.location.href = `/stock/${encodeURIComponent(row.dataset.symbol)}`;
 });
+
+// ---------------------------------------------------------------------------
+// SEARCH QUICK-WATCH STAR
+// Adds a star button to each navbar search result row. Clicking toggles the
+// symbol in the watchlist without leaving the dropdown. State is driven by
+// watchedSymbols (kept fresh by refreshWatchlist) so decorated rows paint
+// correctly even if they render before the first watchlist fetch returns.
+// ---------------------------------------------------------------------------
+
+function applyWatchStarState(btn, symbol, watched) {
+    btn.classList.toggle("is-watched", watched);
+    btn.setAttribute("aria-pressed", String(watched));
+    const label = watched
+        ? `Remove ${symbol} from watchlist`
+        : `Add ${symbol} to watchlist`;
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
+}
+
+function syncSearchWatchStars() {
+    document.querySelectorAll("#search-results .search-watch-btn").forEach((btn) => {
+        const sym = String(btn.dataset.symbol || "").trim().toUpperCase();
+        if (!sym) return;
+        applyWatchStarState(btn, sym, watchedSymbols.has(sym));
+        btn.disabled = pendingWatchToggles.has(sym);
+    });
+}
+
+function decorateNavbarSearchResults(resultsEl) {
+    if (!resultsEl) return;
+    resultsEl.querySelectorAll(".search-row[data-symbol]").forEach((row) => {
+        if (row.querySelector(".search-watch-btn")) return;
+        const symbol = String(row.dataset.symbol || "").trim().toUpperCase();
+        if (!symbol) return;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "search-watch-btn";
+        btn.dataset.symbol = symbol;
+        btn.append(icon("star"));
+        applyWatchStarState(btn, symbol, watchedSymbols.has(symbol));
+        btn.disabled = pendingWatchToggles.has(symbol);
+        row.append(btn);
+    });
+}
+
+async function toggleSearchWatch(btn) {
+    const symbol = String(btn.dataset.symbol || "").trim().toUpperCase();
+    if (!symbol || pendingWatchToggles.has(symbol)) return;
+    pendingWatchToggles.add(symbol);
+    btn.disabled = true;
+    const wasWatched = watchedSymbols.has(symbol);
+
+    try {
+        if (!wasWatched) {
+            const response = await fetch("/api/watchlist", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ symbol }),
+            });
+            if (response.ok || response.status === 409) {
+                watchedSymbols.add(symbol);
+                syncSearchWatchStars();
+                refreshWatchlist();
+            } else {
+                const data = await response.json().catch(() => null);
+                showToast(
+                    data?.error || `Could not add ${symbol} (HTTP ${response.status})`,
+                    "error"
+                );
+            }
+        } else {
+            const response = await fetch(
+                `/api/watchlist/${encodeURIComponent(symbol)}`,
+                { method: "DELETE" }
+            );
+            if (response.ok || response.status === 404) {
+                watchedSymbols.delete(symbol);
+                syncSearchWatchStars();
+                refreshWatchlist();
+            } else {
+                const data = await response.json().catch(() => null);
+                showToast(
+                    data?.error || `Could not remove ${symbol} (HTTP ${response.status})`,
+                    "error"
+                );
+            }
+        }
+    } catch (err) {
+        console.error("search watch toggle failed:", err);
+        showToast("Could not reach the server — is it running?", "error");
+    } finally {
+        pendingWatchToggles.delete(symbol);
+        btn.disabled = false;
+        syncSearchWatchStars();
+    }
+}
+
+document.getElementById("search-results")?.addEventListener("click", (event) => {
+    const btn = event.target.closest(".search-watch-btn");
+    if (!btn) return;
+    event.stopPropagation();
+    toggleSearchWatch(btn);
+});
+if (typeof setNavbarSearchDecorator === "function") {
+    setNavbarSearchDecorator(decorateNavbarSearchResults);
+}
 
 // Privacy toggle — hide sensitive values for screen sharing. State
 // persists in localStorage so the user's preference survives refreshes.

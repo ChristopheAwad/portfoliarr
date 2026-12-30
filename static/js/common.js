@@ -594,6 +594,10 @@ const ICONS = {
     check: [
         { tag: "polyline", attrs: { points: "20 6 9 17 4 12" } },
     ],
+    star: [
+        { tag: "polygon",
+          attrs: { points: "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" } },
+    ],
 };
 
 // Build one icon as a live SVG element (never an HTML string). className
@@ -987,6 +991,7 @@ function setupTickerSuggestions(inputEl, resultsEl, onPick, options = {}) {
     const pickTypedTextOnEnter = options.pickTypedTextOnEnter === true;
     const defaultResults = options.defaultResults || [];
     const defaultHeading = options.defaultHeading || null;
+    const onRender = typeof options.onRender === "function" ? options.onRender : null;
 
     // Per-instance debounce timer — two dropdowns on one page cannot reset
     // each other's pending searches.
@@ -1002,6 +1007,7 @@ function setupTickerSuggestions(inputEl, resultsEl, onPick, options = {}) {
     function showDefaults() {
         if (defaultResults.length === 0) return false;
         renderSearchResults(resultsEl, defaultResults, null, defaultHeading);
+        if (onRender) onRender(resultsEl);
         return true;
     }
 
@@ -1029,6 +1035,7 @@ function setupTickerSuggestions(inputEl, resultsEl, onPick, options = {}) {
                 payload.results,
                 payload.results.length === 0 ? "No matches" : null
             );
+            if (onRender) onRender(resultsEl);
         } catch (err) {
             console.error("search failed:", err);
             if (inputEl.value.trim() === query) {
@@ -1092,6 +1099,7 @@ function setupTickerSuggestions(inputEl, resultsEl, onPick, options = {}) {
     // the rows are rebuilt on every search, so listeners attached to the
     // rows themselves would die with each rebuild — delegation survives it.
     resultsEl.addEventListener("click", (event) => {
+        if (event.target.closest(".search-watch-btn")) return;
         const row = event.target.closest(".search-row");
         if (!row) return; // click landed on the padding or a message row
         hide();
@@ -1245,6 +1253,14 @@ function setupComparePicker({
 // means "go" here (the same reflex the box had before this factory
 // existed): the first suggestion, or the raw typed text as a symbol — the
 // detail page shows an honest "Unknown symbol" if Yahoo doesn't know it.
+let navbarSearchDecorator = null;
+function setNavbarSearchDecorator(fn) {
+    navbarSearchDecorator = typeof fn === "function" ? fn : null;
+    const resultsEl = document.getElementById("search-results");
+    if (navbarSearchDecorator && resultsEl && !resultsEl.hidden) {
+        navbarSearchDecorator(resultsEl);
+    }
+}
 setupTickerSuggestions(
     document.getElementById("ticker-search"),
     document.getElementById("search-results"),
@@ -1255,7 +1271,8 @@ setupTickerSuggestions(
         window.location.href = `/stock/${encodeURIComponent(symbol)}`;
     },
     { scopeEl: document.querySelector(".search-container"),
-      pickTypedTextOnEnter: true }
+      pickTypedTextOnEnter: true,
+      onRender: (el) => { if (navbarSearchDecorator) navbarSearchDecorator(el); } }
 );
 
 // ---------------------------------------------------------------------------
