@@ -256,15 +256,31 @@ def _add_static_version(endpoint, values):
 def _inject_user_context():
     user = getattr(g, "user", None) if has_request_context() else None
     if user is None:
-        return {"current_user_id": None, "initial_portfolios": None}
+        return {
+            "current_user_id": None,
+            "initial_portfolios": None,
+            "initial_known_tickers": None,
+        }
     user_id = user.get("id") if isinstance(user, dict) else getattr(user, "id", None)
     if user_id is None:
-        return {"current_user_id": None, "initial_portfolios": None}
+        return {
+            "current_user_id": None,
+            "initial_portfolios": None,
+            "initial_known_tickers": None,
+        }
     try:
         portfolios = db.get_portfolios(user_id)
     except Exception:  # noqa: BLE001 - signed-in page must still render
         portfolios = []
-    return {"current_user_id": user_id, "initial_portfolios": portfolios}
+    try:
+        known_tickers = db.get_known_tickers(user_id)
+    except Exception:  # noqa: BLE001 - signed-in page must still render
+        known_tickers = []
+    return {
+        "current_user_id": user_id,
+        "initial_portfolios": portfolios,
+        "initial_known_tickers": known_tickers,
+    }
 
 
 @app.before_request

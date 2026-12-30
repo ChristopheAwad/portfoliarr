@@ -905,7 +905,67 @@ function showToast(message, type = "error") {
 // a network call. Every keypress resets the timer; only a pause of
 // DEBOUNCE_MS actually fires the fetch. Typing "apple" costs one request,
 // not five.
-const DEBOUNCE_MS = 300;
+const DEBOUNCE_MS = 150;
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_MAX = 100;
+const searchCache = new Map();
+
+function getCachedSearch(query) {
+    const key = query.toLowerCase();
+    const entry = searchCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.cachedAt >= SEARCH_CACHE_TTL_MS) {
+        searchCache.delete(key);
+        return null;
+    }
+    return entry.results;
+}
+
+function setCachedSearch(query, results) {
+    const key = query.toLowerCase();
+    if (searchCache.has(key)) searchCache.delete(key);
+    if (searchCache.size >= SEARCH_CACHE_MAX) {
+        searchCache.delete(searchCache.keys().next().value);
+    }
+    searchCache.set(key, { results, cachedAt: Date.now() });
+}
+
+function loadInitialKnownTickers() {
+    let el = null;
+    try { el = document.getElementById("initial-known-tickers"); } catch { return []; }
+    if (!el) return [];
+    let parsed;
+    try { parsed = JSON.parse(el.textContent || ""); } catch { return []; }
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item) => item && typeof item.symbol === "string" && item.symbol.trim());
+}
+
+function matchLocalTickers(query, candidates, limit = 8, excludeSymbol = null) {
+    const needle = String(query || "").trim().toLowerCase();
+    if (!needle || !Array.isArray(candidates) || candidates.length === 0) return [];
+    const excluded = excludeSymbol ? String(excludeSymbol).toUpperCase() : null;
+    const ranked = [];
+    for (const item of candidates) {
+        if (!item || typeof item !== "object") continue;
+        const sym = String(item.symbol || "");
+        if (!sym || (excluded && sym.toUpperCase() === excluded)) continue;
+        const symLow = sym.toLowerCase();
+        const nameLow = String(item.name || "").toLowerCase();
+        let rank = null;
+        if (symLow.startsWith(needle)) {
+            rank = 0;
+        } else if (symLow.includes(needle) || nameLow.startsWith(needle) || nameLow.includes(" " + needle)) {
+            rank = 1;
+        } else if (nameLow.includes(needle)) {
+            rank = 2;
+        }
+        if (rank !== null) ranked.push({ rank, symLow, item });
+    }
+    ranked.sort((a, b) => a.rank - b.rank || a.symLow.localeCompare(b.symLow));
+    return ranked.slice(0, limit).map((entry) => entry.item);
+}
+
+const knownTickers = loadInitialKnownTickers();
 
 // Build one clickable suggestion row: symbol + name on the left, the
 // security type and exchange on the right ("Equity · NASDAQ").
@@ -992,12 +1052,32 @@ function setupTickerSuggestions(inputEl, resultsEl, onPick, options = {}) {
     const defaultResults = options.defaultResults || [];
     const defaultHeading = options.defaultHeading || null;
     const onRender = typeof options.onRender === "function" ? options.onRender : null;
+    const localCandidates = options.localCandidates ?? (
+        typeof knownTickers !== "undefined" ? knownTickers : []
+    );
+    const excludeSymbol = options.excludeSymbol || null;
+    const cacheGet = typeof getCachedSearch === "function"
+        ? getCachedSearch : () => null;
+    const cacheSet = typeof setCachedSearch === "function"
+        ? setCachedSearch : () => {};
+    const findLocal = typeof matchLocalTickers === "function"
+        ? matchLocalTickers : () => [];
 
     // Per-instance debounce timer — two dropdowns on one page cannot reset
     // each other's pending searches.
     let searchTimer = null;
+    let activeController = null;
+
+    function abortActiveSearch() {
+        if (activeController) {
+            activeController.abort();
+            activeController = null;
+        }
+    }
 
     function hide() {
+        clearTimeout(searchTimer);
+        abortActiveSearch();
         resultsEl.hidden = true;
         resultsEl.textContent = "";
     }
@@ -1013,15 +1093,21 @@ function setupTickerSuggestions(inputEl, resultsEl, onPick, options = {}) {
 
     // One search cycle: HTTP GET -> check status -> parse JSON -> paint.
     async function runSearch(query) {
+        abortActiveSearch();
+        const controller = typeof AbortController === "function"
+            ? new AbortController() : null;
+        activeController = controller;
         try {
             // encodeURIComponent: queries are user text and may contain
             // URL-hostile characters ("&", "#", spaces).
             const response = await fetch(
-                `/api/search?q=${encodeURIComponent(query)}`
+                `/api/search?q=${encodeURIComponent(query)}`,
+                controller ? { signal: controller.signal } : undefined
             );
             // fetch does NOT throw on 4xx/5xx — only on network failure.
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const payload = await response.json();
+            if (activeController === controller) activeController = null;
 
             // Stale-guard: while this request was in flight the user may
             // have kept typing, and a SLOWER EARLIER request can land
@@ -1030,6 +1116,7 @@ function setupTickerSuggestions(inputEl, resultsEl, onPick, options = {}) {
             // runSearch will paint).
             if (inputEl.value.trim() !== query) return;
 
+            cacheSet(query, payload.results);
             renderSearchResults(
                 resultsEl,
                 payload.results,
@@ -1037,9 +1124,23 @@ function setupTickerSuggestions(inputEl, resultsEl, onPick, options = {}) {
             );
             if (onRender) onRender(resultsEl);
         } catch (err) {
+            if (activeController === controller) activeController = null;
+            if (err && err.name === "AbortError") return;
             console.error("search failed:", err);
             if (inputEl.value.trim() === query) {
-                renderSearchResults(resultsEl, [], "Search unavailable");
+                const localHits = findLocal(
+                    query, localCandidates, 8, excludeSymbol
+                );
+                if (localHits.length > 0) {
+                    renderSearchResults(
+                        resultsEl,
+                        localHits,
+                        "Showing your tickers — live search unavailable"
+                    );
+                    if (onRender) onRender(resultsEl);
+                } else {
+                    renderSearchResults(resultsEl, [], "Search unavailable");
+                }
             }
         }
     }
@@ -1047,12 +1148,30 @@ function setupTickerSuggestions(inputEl, resultsEl, onPick, options = {}) {
     inputEl.addEventListener("input", () => {
         const query = inputEl.value.trim();
         clearTimeout(searchTimer); // reset the debounce window
+        abortActiveSearch();
         if (!query) {
             // The field went empty while focused: show local defaults when
             // the caller supplied them (the comparison picker), otherwise
             // close like the navbar/ledger always did.
             if (!showDefaults()) hide();
             return;
+        }
+        const cached = cacheGet(query);
+        if (cached !== null) {
+            renderSearchResults(
+                resultsEl,
+                cached,
+                cached.length === 0 ? "No matches" : null
+            );
+            if (onRender) onRender(resultsEl);
+            return;
+        }
+        const localHits = findLocal(
+            query, localCandidates, 8, excludeSymbol
+        );
+        if (localHits.length > 0) {
+            renderSearchResults(resultsEl, localHits, null, "Your tickers");
+            if (onRender) onRender(resultsEl);
         }
         searchTimer = setTimeout(() => runSearch(query), DEBOUNCE_MS);
     });
@@ -1242,6 +1361,7 @@ function setupComparePicker({
         scopeEl: inputEl,
         defaultResults: defaults,
         defaultHeading: "Suggested",
+        excludeSymbol: primarySymbol,
     });
 
     renderChips();

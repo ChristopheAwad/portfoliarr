@@ -59,6 +59,7 @@ def fake_yf(monkeypatch):
         "history_by_interval": {},  # optional per-interval DataFrames
         "fail_intervals": set(),    # history() raises for these intervals
         "search": None,   # tests assign a list of Yahoo search hits here
+        "search_kwargs": [],  # keyword flags passed to yf.Search, in order
     }
 
     class FakeTicker:
@@ -88,8 +89,9 @@ def fake_yf(monkeypatch):
     class FakeSearch:
         """Stand-in for yf.Search: same constructor signature, same
         .quotes attribute the real library exposes after its fetch."""
-        def __init__(self, query, max_results=8):
+        def __init__(self, query, max_results=8, **kwargs):
             calls.append(("search", query, max_results))
+            state["search_kwargs"].append(kwargs)
             by_query = state.get("search_by_query") or {}
             self.quotes = by_query.get(query, state["search"])
 
@@ -1260,6 +1262,167 @@ def test_search_failure_propagates(monkeypatch):
     monkeypatch.setattr(market_data, "yf", ExplodingYf)
     with pytest.raises(ConnectionError):
         market_data.search_tickers("apple")
+
+
+def test_search_uses_slim_payload_flags(fake_yf):
+    """yfinance is asked for quotes only: no news, lists, CBs, nav links,
+    or research cards."""
+    fake_yf.state["search"] = [{"symbol": "AAPL", "shortname": "Apple Inc."}]
+    market_data.search_tickers("apple")
+    assert fake_yf.state["search_kwargs"] == [{
+        "news_count": 0,
+        "lists_count": 0,
+        "include_cb": False,
+        "include_nav_links": False,
+        "include_research": False,
+    }]
+
+
+def test_search_cache_normalizes_query_case_and_whitespace(fake_yf):
+    """Same query with different casing/whitespace reuses the cached hits."""
+    fake_yf.state["search"] = [
+        {"symbol": "AAPL", "shortname": "Apple Inc.",
+         "exchDisp": "NASDAQ", "typeDisp": "Equity"},
+    ]
+    first = market_data.search_tickers("Apple")
+    second = market_data.search_tickers("  apple  ")
+    assert first == second
+    search_calls = [c for c in fake_yf.calls if c[0] == "search"]
+    assert search_calls == [("search", "Apple", 8)]
+
+
+def test_search_cache_separates_different_limits(fake_yf):
+    """A cached limit=8 answer must not satisfy a limit=5 request."""
+    fake_yf.state["search"] = [{"symbol": "AAPL", "shortname": "Apple Inc."}]
+    market_data.search_tickers("apple", limit=8)
+    market_data.search_tickers("apple", limit=5)
+    search_calls = [c for c in fake_yf.calls if c[0] == "search"]
+    assert search_calls == [
+        ("search", "apple", 8),
+        ("search", "apple", 5),
+    ]
+
+
+def test_search_cache_expires_after_ttl(fake_yf):
+    """An entry older than _SEARCH_TTL_SECONDS refetches from Yahoo."""
+    fake_yf.state["search"] = [{"symbol": "AAPL", "shortname": "Apple Inc."}]
+    market_data.search_tickers("apple")
+    key = ("apple", 8)
+    market_data._search_cache[key]["fetched_at"] -= (
+        market_data._SEARCH_TTL_SECONDS + 1)
+    market_data.search_tickers("apple")
+    search_calls = [c for c in fake_yf.calls if c[0] == "search"]
+    assert len(search_calls) == 2
+
+
+def test_search_cache_evicts_oldest_when_full(fake_yf, monkeypatch):
+    """The cache stays bounded: inserting a fourth entry evicts the first."""
+    monkeypatch.setattr(market_data, "_SEARCH_CACHE_MAX_ENTRIES", 3)
+    fake_yf.state["search"] = [{"symbol": "AAPL", "shortname": "Apple Inc."}]
+    for query in ("q1", "q2", "q3", "q4"):
+        market_data.search_tickers(query)
+    assert len(market_data._search_cache) == 3
+    assert ("q1", 8) not in market_data._search_cache
+    assert all((q, 8) in market_data._search_cache for q in ("q2", "q3", "q4"))
+
+
+def test_search_cache_returns_independent_dicts(fake_yf):
+    """Cached hits are shallow-copied so callers cannot mutate the cache."""
+    fake_yf.state["search"] = [{"symbol": "AAPL", "shortname": "Apple Inc."}]
+    first = market_data.search_tickers("apple")
+    first[0]["symbol"] = "MUTATED"
+    second = market_data.search_tickers("apple")
+    assert second[0]["symbol"] == "AAPL"
+
+
+def test_search_empty_result_is_cached(fake_yf):
+    """[] is a valid Yahoo answer and is cached like any other success."""
+    fake_yf.state["search"] = []
+    assert market_data.search_tickers("zzzz") == []
+    assert market_data.search_tickers("zzzz") == []
+    search_calls = [c for c in fake_yf.calls if c[0] == "search"]
+    assert len(search_calls) == 1
+
+
+def test_search_failure_is_not_cached_and_retries(monkeypatch):
+    """A failed search raises, is not cached, and the next call retries."""
+    attempts = []
+
+    class FlakySearch:
+        def __init__(self, query, max_results=8, **kwargs):
+            attempts.append(query)
+            if len(attempts) == 1:
+                raise ConnectionError("yahoo down")
+            self.quotes = [{"symbol": "AAPL", "shortname": "Apple Inc."}]
+
+    class FlakyYf:
+        Search = FlakySearch
+
+    monkeypatch.setattr(market_data, "yf", FlakyYf)
+    with pytest.raises(ConnectionError):
+        market_data.search_tickers("apple")
+    results = market_data.search_tickers("apple")
+    assert [r["symbol"] for r in results] == ["AAPL"]
+    assert attempts == ["apple", "apple"]
+
+
+def test_concurrent_searches_share_one_yahoo_call(monkeypatch):
+    """Two simultaneous uncached searches for one key share one fetch."""
+    entered = threading.Event()
+    release = threading.Event()
+    joined = threading.Event()
+    calls = []
+    calls_lock = threading.Lock()
+
+    class BlockingSearch:
+        def __init__(self, query, max_results=8, **kwargs):
+            with calls_lock:
+                calls.append(query)
+            entered.set()
+            if not release.wait(timeout=5):
+                raise RuntimeError("test did not release search")
+            self.quotes = [{"symbol": "AAPL", "shortname": "Apple Inc."}]
+
+    class BlockingYf:
+        Search = BlockingSearch
+
+    base_future = market_data.Future
+
+    class SignallingFuture(base_future):
+        def result(self, timeout=None):
+            joined.set()
+            return super().result(timeout=timeout)
+
+    monkeypatch.setattr(market_data, "yf", BlockingYf)
+    monkeypatch.setattr(market_data, "Future", SignallingFuture)
+
+    results = []
+    errors = []
+
+    def worker():
+        try:
+            results.append(market_data.search_tickers("aapl"))
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    owner = threading.Thread(target=worker, daemon=True)
+    owner.start()
+    assert entered.wait(timeout=2)
+
+    waiter = threading.Thread(target=worker, daemon=True)
+    waiter.start()
+    assert joined.wait(timeout=2)
+
+    release.set()
+    owner.join(timeout=5)
+    waiter.join(timeout=5)
+
+    assert not owner.is_alive() and not waiter.is_alive()
+    assert errors == []
+    assert calls == ["aapl"]
+    assert len(results) == 2
+    assert results[0] == results[1]
+    assert results[0] is not results[1]
 
 
 # ── WS listing resolution ─────────────────────────────────────────────

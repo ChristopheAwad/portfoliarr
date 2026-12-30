@@ -63,6 +63,7 @@
     <script defer src="{{ url_for('static', filename='js/common.js') }}"></script>
     {% block scripts %}{% endblock %}
     {% if initial_portfolios is not none %}<script id="initial-portfolios" type="application/json">{{ initial_portfolios | tojson }}</script>{% endif %}
+    {% if initial_known_tickers is not none %}<script id="initial-known-tickers" type="application/json">{{ initial_known_tickers | tojson }}</script>{% endif %}
 </head>
 <!-- The body tag itself is a block hole: pages can stamp attributes onto
      it. stock.html uses it for data-symbol (stock.js's identity hook). -->
